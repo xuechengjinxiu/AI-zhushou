@@ -1,0 +1,43 @@
+# Local build products and downloaded toolchains
+/build/
+/dist/
+/work/*
+!/work/app-src/
+!/work/windows-app/
+!/work/package-windows-kit.py
+!/work/LICENSE-CODEX
+!/work/CODEX-BINARY-SOURCE.txt
+
+# Keep the original Python desktop/web prototype as source
+/outputs/*
+!/outputs/codex-glm-mvp/
+
+**/build/
+**/dist/
+**/vendor/
+/work/windows-app/outputs/
+.venv*/
+__pycache__/
+*.py[cod]
+.DS_Store
+*.log
+
+# Personal configuration, credentials, sessions and generated assets
+.env
+.env.*
+!.env.example
+.codex-glm/
+api-settings.plist
+*.sqlite
+*.sqlite-*
+*.pem
+*.key
+
+# Distributable binaries are built locally, not stored in source history
+*.app/
+*.dmg
+*.exe
+*.zip
+*.tgz
+*.tar.gz
+*.tar.xz

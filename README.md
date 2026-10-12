@@ -1,92 +1,139 @@
-# Desktop Agent
+# Desktop Agent · 筑水帮手
 
-desktop agent for architectural design
+面向建筑设计和日常项目工作的本地桌面 Agent。仓库包含 macOS 原生客户端、Windows 桌面客户端，以及早期 Python 桌面 / 网页原型。当前两端版本均为 **v0.6.0 · build43**，默认开发分支为 `main`。
 
-## Getting started
+正式客户端通过内置 Codex App Server 与兼容 Responses API 的模型服务通信，可以读取附件、修改项目文件、运行本机工具、生成图片，并展示任务状态与执行记录。模型服务地址和 API Key 由每位使用者首次启动时自行配置。
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+## 功能
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+- 项目文件夹与通用会话、历史任务恢复和删除。
+- 流式回复、可折叠思考摘要、可展开的命令与输出记录。
+- 图片、音频、文件和文件夹附件，图片预览与剪贴板粘贴。
+- 任务停止、调整方向、待处理消息队列，以及最多 3 个并行运行任务。
+- 可切换模型和推理强度；默认模型为 `glm-5.3-flash`。
+- 默认按需确认，也可由使用者切换到完全访问模式。
 
-## Add your files
+模型选项还包括 `gpt-5.6-sol`、`gpt-6-astra` 和 `gpt-6.1-sol`，实际可用性取决于配置的 API 服务。CAD、3D 建模等任务需要电脑已安装对应软件或解析工具。
 
-- [ ] [Create](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#create-a-file) or [upload](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#upload-a-file) files
-- [ ] [Add files using the command line](https://docs.gitlab.com/ee/gitlab-basics/add-file.html#add-a-file-using-the-command-line) or push an existing Git repository with the following command:
+## 目录
 
+| 路径 | 内容 |
+| --- | --- |
+| `work/app-src/` | macOS Swift / AppKit 客户端、应用信息、图标生成和构建脚本 |
+| `work/app-src/tests/` | macOS 连接、附件、消息队列与界面回归测试，以及引擎诊断脚本 |
+| `work/windows-app/` | Windows Python / Tk 客户端、PyInstaller 配置和一键构建工具 |
+| `work/windows-app/tests/` | Windows 源码、打包和界面回归测试 |
+| `work/package-windows-kit.py` | 生成带运行时归档与校验清单的 Windows 源码构建包 |
+| `outputs/codex-glm-mvp/` | 早期 Python 桌面 / 网页原型，使用 Chat Completions API |
+| `.github/workflows/build-windows.yml` | 可在 GitHub 镜像仓库运行的 Windows 构建流程 |
+| `work/CODEX-BINARY-SOURCE.txt` | macOS 引擎版本、来源和 SHA-256 |
+| `work/LICENSE-CODEX` | Codex 组件的 Apache-2.0 许可证 |
+
+Git 管理源码、文档、测试和构建配置。运行时二进制、安装包、构建输出、下载工具链、本机 API 配置和会话数据库均被 `.gitignore` 排除。早期原型虽然位于 `outputs/`，其源码仍纳入版本管理。
+
+## 获取源码
+
+```bash
+git clone http://139.9.181.38:8848/xuechengjinxiu/desktop-agent.git
+cd desktop-agent
 ```
-cd existing_repo
-git remote add origin http://139.9.181.38:8848/xuechengjinxiu/desktop-agent.git
-git branch -M main
-git push -uf origin main
+
+## 构建 macOS 客户端
+
+环境：Apple Silicon Mac、macOS 14 或更新版本、Xcode Command Line Tools（`swiftc`、`sips`、`iconutil`、`codesign`、`hdiutil`）。可使用 `xcode-select --install` 安装命令行开发工具。
+
+先准备与本项目兼容的两个 ARM64 引擎可执行文件，放在：
+
+```text
+work/codex-server/codex-app-server
+work/codex-server/codex-code-mode-host
 ```
 
-## Integrate with your tools
+当前版本使用 `codex-cli 0.154.0-alpha.6.2`，文件来源与预期校验值见 [CODEX-BINARY-SOURCE.txt](work/CODEX-BINARY-SOURCE.txt)。这两个文件不在 Git 中，也不会由 macOS 构建脚本自动下载；可以从维护者提供的对应运行组件或现有同版本应用的 `Contents/Resources/` 中复制。下面把 `RUNTIME_SOURCE` 替换为实际资源目录：
 
-- [ ] [Set up project integrations](http://139.9.181.38:8848/xuechengjinxiu/desktop-agent/-/settings/integrations)
+```bash
+RUNTIME_SOURCE="/absolute/path/to/Contents/Resources"
+mkdir -p work/codex-server
+install -m 755 "$RUNTIME_SOURCE/codex-app-server" work/codex-server/codex-app-server
+install -m 755 "$RUNTIME_SOURCE/codex-code-mode-host" work/codex-server/codex-code-mode-host
+shasum -a 256 work/codex-server/codex-app-server work/codex-server/codex-code-mode-host
+```
 
-## Collaborate with your team
+确认 SHA-256 与来源文件一致后，在仓库根目录执行：
 
-- [ ] [Invite team members and collaborators](https://docs.gitlab.com/ee/user/project/members/)
-- [ ] [Create a new merge request](https://docs.gitlab.com/ee/user/project/merge_requests/creating_merge_requests.html)
-- [ ] [Automatically close issues from merge requests](https://docs.gitlab.com/ee/user/project/issues/managing_issues.html#closing-issues-automatically)
-- [ ] [Enable merge request approvals](https://docs.gitlab.com/ee/user/project/merge_requests/approvals/)
-- [ ] [Automatically merge when pipeline succeeds](https://docs.gitlab.com/ee/user/project/merge_requests/merge_when_pipeline_succeeds.html)
+```bash
+zsh work/app-src/build.sh
+```
 
-## Test and Deploy
+输出为 `outputs/筑水帮手.app` 和 `outputs/筑水帮手-macOS-arm64.dmg`。脚本采用本地 ad-hoc 签名；公开分发需另外配置 Developer ID 签名与 Apple 公证。
 
-Use the built-in continuous integration in GitLab.
+## 构建 Windows 客户端
 
-- [ ] [Get started with GitLab CI/CD](https://docs.gitlab.com/ee/ci/quick_start/index.html)
-- [ ] [Analyze your code for known vulnerabilities with Static Application Security Testing(SAST)](https://docs.gitlab.com/ee/user/application_security/sast/)
-- [ ] [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/ee/topics/autodevops/requirements.html)
-- [ ] [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/ee/user/clusters/agent/)
-- [ ] [Set up protected environments](https://docs.gitlab.com/ee/ci/environments/protected_environments.html)
+环境：Windows 10/11 x64、Python 3.11–3.13 x64（保留 Tcl/Tk）、PowerShell，以及首次构建所需的网络访问。
 
-***
+在 PowerShell 中执行：
 
-# Editing this README
+```powershell
+cd work\windows-app
+.\build-windows.ps1
+```
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!).  Thank you to [makeareadme.com](https://www.makeareadme.com/) for this template.
+也可以双击 `work/windows-app/build-windows.cmd`。脚本创建独立构建环境、安装 PyInstaller / Pillow / tkinterdnd2，并下载固定版本 `0.154.0` 的 Codex Windows 运行组件。下载归档来自 npm 镜像，必须通过脚本中固定的 SHA-256 校验；本机已有归档时可以复用。
 
-## Suggestions for a good README
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+构建流程运行回归测试，并在临时目录真实启动打包后的 EXE 完成离线自检，全部成功后生成：
 
-## Name
-Choose a self-explaining name for your project.
+```text
+work/windows-app/dist/Codex GLM/Codex GLM.exe
+work/windows-app/outputs/Codex-GLM-Windows-x64.zip
+work/windows-app/outputs/Zhushui-Windows-x64-v0.6.0-build43.zip
+work/windows-app/outputs/Zhushui-Windows-x64-v0.6.0-build43.zip.sha256
+```
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+使用者无需安装 Python 或 Codex CLI。分发时提供完整 ZIP，保留 EXE 旁的 `_internal` 文件夹。详细说明见 [README-Windows.md](work/windows-app/README-Windows.md) 和 [README-USER.txt](work/windows-app/README-USER.txt)。
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+需要提供自带运行时归档的源码构建包时，先准备 `work/windows-app/vendor/openai-codex-0.154.0-win32-x64.tgz`（Windows 构建脚本首次下载后会保留该文件），再在仓库根目录执行 `python3 work/package-windows-kit.py`。
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+## 首次使用与本机数据
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+1. 启动应用，填写 API 服务根地址和个人 API Key。服务需支持 `/v1/responses`；图片生成使用 `/v1/images/generations`。
+2. 选择项目文件夹，或直接开始通用任务。
+3. 输入任务、添加附件并选择模型。Enter 发送，Shift + Enter 换行。
+4. 运行中可停止、补充要求并调整方向，或把消息加入待处理队列。
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+API Key 和历史会话保存在本机：macOS 使用 `~/Library/Application Support/CodexGLM/`，API 设置文件权限为 `0600`；Windows 使用 `%APPDATA%\CodexGLM\`，API Key 使用 Windows DPAPI 保护。不要把这些目录提交到仓库。生成的图片保存到工作区 `.codex-glm/generated-images/`。
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
+两端配置的上下文窗口为 128000，自动压缩阈值为 112000。模型流空闲超时为 180 秒；客户端连续 5 分钟无进展会恢复连接，工具执行期间暂停该检测。
 
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
+## 验证
 
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
+macOS 连接和界面回归测试不需要真实 API Key，在仓库根目录执行：
 
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
+```bash
+mkdir -p work/build
+swiftc -D CONNECTION_TESTS -target arm64-apple-macosx14.0 \
+  -framework AppKit -framework PDFKit \
+  work/app-src/main.swift work/app-src/tests/ConnectionTests.swift \
+  -o work/build/connection-tests
+work/build/connection-tests
+```
 
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
+Windows 在具备 Tk 桌面环境和 Pillow 的 Python 中执行：
 
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
+```powershell
+cd work\windows-app
+python -m unittest discover -s tests -v
+```
 
-## License
-For open source projects, say how it is licensed.
+尚未下载运行时归档的纯源码检出会跳过本地归档校验测试；构建脚本仍会强制校验下载归档。Windows EXE 的运行验证须在 Windows 完成，macOS 上的源码 / Tk 测试不能替代它。
 
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+`work/app-src/tests/probe_engine_retry.py` 使用本地模拟接口测试引擎重试，不需要真实 Key。`probe_history_compaction.js` 是人工诊断工具，会读取当前本机配置并向模型服务发送请求，可能产生费用，不属于默认回归测试。
+
+## 早期 Python 原型
+
+`outputs/codex-glm-mvp/` 保留独立桌面入口 `desktop_app.py` 和网页入口 `app.py`，供参考与调试。它使用 Chat Completions API 和较简单的工具权限模型，与正式客户端不同。启动方法见其 [README](outputs/codex-glm-mvp/README.md)。
+
+## 持续集成与第三方组件
+
+现有 `.github/workflows/build-windows.yml` 仅在 GitHub Actions 生效；仓库尚未提供 `.gitlab-ci.yml`，当前使用上述本机构建命令。
+
+Codex App Server 与 Code Mode Host 来自 [openai/codex](https://github.com/openai/codex)，其 Apache-2.0 许可证保留在仓库和分发包中。客户端项目自身未另行指定开源许可证。

@@ -1,0 +1,9 @@
+.venv/
+.venv-build/
+.venv-build311/
+build/
+dist/
+outputs/
+vendor/
+__pycache__/
+*.pyc

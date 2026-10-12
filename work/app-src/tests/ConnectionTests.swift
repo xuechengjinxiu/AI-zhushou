@@ -1,0 +1,264 @@
+import AppKit
+import Foundation
+
+private final class Recorder: AppServerClientDelegate {
+    var completions: [String] = []
+    var connections: [String] = []
+    var events: [String] = []
+    var text = ""
+    func appServerDidStart() {}
+    func appServerDidStop(_ reason: String) {}
+    func appServerDidCreateThread(_ threadID: String) {}
+    func appServerDidUpdateHistory(_ threads: [JSON]) {}
+    func appServerDidResumeThread(_ threadID: String, thread: JSON) {}
+    func appServerDidDeleteThread(_ threadID: String, error: String?) {}
+    func appServerDidBeginTurn() {}
+    func appServerDidCompleteTurn(_ status: String) { completions.append(status) }
+    func appServerDidUpdateConnection(_ message: String) { connections.append(message) }
+    func appServerDidReceiveAgentDelta(_ delta: String) { text += delta }
+    func appServerDidReceiveReasoningSummary(_ delta: String) {}
+    func appServerDidReceiveActivity(_ title: String, detail: String?, isError: Bool) { events.append(title) }
+    func appServerDidUpdateCommand(itemID: String, command: String, output: String, completed: Bool) {}
+    func appServerDidGenerateImage(_ url: URL) {}
+    func appServerDidReceiveServerRequest(id: Any, method: String, params: JSON) {}
+}
+
+private func drain() { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+private func failure(_ retry: Bool, turn: String = "turn-a", thread: String = "thread-a") -> JSON {
+    ["threadId": thread, "turnId": turn, "willRetry": retry,
+     "error": ["message": "Reconnecting...", "additionalDetails": "stream disconnected before completion",
+               "codexErrorInfo": ["responseStreamDisconnected": ["httpStatusCode": NSNull()]]]]
+}
+
+func runConnectionTests() {
+    var passed = 0
+    func check(_ name: String, _ body: (AppServerClient, Recorder) -> Void) {
+        let client = AppServerClient()
+        let recorder = Recorder()
+        client.delegate = recorder
+        body(client, recorder)
+        client.stop()
+        drain()
+        passed += 1
+        print("PASS \(name)")
+    }
+    let settingsDirectory = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        .appendingPathComponent("筑水配置测试-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: settingsDirectory) }
+    let settingsStore = LocalAPISettingsStore(directory: settingsDirectory)
+    precondition(settingsStore.save(apiOrigin: "https://toapis.cn", apiKey: "local-test-key"))
+    precondition(settingsStore.read()?.apiOrigin == "https://toapis.cn")
+    precondition(settingsStore.read()?.apiKey == "local-test-key")
+    let mode = try! FileManager.default.attributesOfItem(atPath: settingsDirectory.appendingPathComponent("api-settings.plist").path)[.posixPermissions] as! NSNumber
+    precondition(mode.intValue & 0o777 == 0o600)
+    print("PASS local API settings persist without Keychain access")
+    check("five visible retries, bounded cancellation, one completion") { c, r in
+        c.testBegin()
+        for _ in 1...5 { c.testNotify("error", failure(true)) }
+        drain()
+        precondition(r.connections == (1...5).map { "重新连接 \($0)/5" })
+        precondition(c.testState.busy && r.completions.isEmpty)
+        c.testNotify("error", failure(true))
+        precondition(c.testState.stopping == "failed")
+        c.testNotify("turn/completed", ["threadId": "thread-a", "turn": ["id": "turn-a", "status": "interrupted"]])
+        c.testNotify("error", failure(true))
+        drain()
+        precondition(r.completions == ["failed"] && !c.testState.busy)
+        precondition(!r.connections.contains("重新连接 6/5"))
+    }
+    check("terminal error unlocks UI even without turn/completed") { c, r in
+        c.testBegin()
+        c.testNotify("error", failure(true))
+        c.testNotify("error", failure(false))
+        c.testNotify("turn/completed", ["turn": ["id": "turn-a", "status": "failed"]])
+        drain()
+        precondition(r.completions == ["failed"] && !c.testState.hasWatchdog)
+    }
+    check("model recovery resets consecutive retry count") { c, r in
+        c.testBegin()
+        c.testNotify("error", failure(true))
+        c.testNotify("item/agentMessage/delta", ["turnId": "turn-a", "delta": "继续"])
+        c.testNotify("error", failure(true))
+        drain()
+        precondition(r.connections == ["重新连接 1/5", "执行中", "重新连接 1/5"])
+        precondition(c.testState.retries == 1 && r.events.contains("连接已恢复"))
+    }
+    check("turn/start RPC failure cannot leave busy state") { c, r in
+        c.testBegin(nil)
+        c.testStartRejected()
+        drain()
+        precondition(r.completions == ["failed"] && !c.testState.busy)
+    }
+    check("partial UTF-8 pipe reads preserve messages and terminal error") { c, r in
+        c.testBegin()
+        let records: [JSON] = [
+            ["method": "item/agentMessage/delta", "params": ["turnId": "turn-a", "delta": "中文回复"]],
+            ["method": "error", "params": failure(false)]
+        ]
+        for record in records {
+            var data = try! JSONSerialization.data(withJSONObject: record)
+            data.append(10)
+            for byte in data { c.testConsume(Data([byte])) }
+        }
+        drain()
+        precondition(r.text == "中文回复" && r.completions == ["failed"])
+    }
+    check("native attempt number remains accurate after partial progress") { c, r in
+        c.testBegin()
+        c.testNotify("error", failure(true))
+        c.testNotify("item/agentMessage/delta", ["turnId": "turn-a", "delta": "部分输出"])
+        var params = failure(true)
+        params["error"] = ["message": "Reconnecting... 3/5", "additionalDetails": "stream lost"]
+        c.testNotify("error", params)
+        drain()
+        precondition(r.connections.last == "重新连接 3/5")
+    }
+    check("silent connection and unresponsive cancellation are bounded") { c, r in
+        c.testBegin()
+        c.testFireWatchdog()
+        precondition(c.testState.stopping == "failed")
+        c.testFireWatchdog()
+        drain()
+        precondition(!c.testState.busy && !c.testState.hasWatchdog && r.completions == ["failed"])
+    }
+    check("long running commands are not model network timeouts") { c, _ in
+        c.testBegin()
+        c.testNotify("item/started", ["turnId": "turn-a", "item": ["type": "commandExecution", "id": "cmd-1"]])
+        precondition(!c.testState.hasWatchdog)
+        c.testFireWatchdog()
+        precondition(c.testState.busy && c.testState.stopping == nil)
+        c.testNotify("item/completed", ["turnId": "turn-a", "item": ["type": "commandExecution", "id": "cmd-1"]])
+        precondition(c.testState.hasWatchdog)
+    }
+    check("stop during reconnect discards further retry events") { c, r in
+        c.testBegin()
+        c.testNotify("error", failure(true))
+        c.interruptTurn()
+        drain()
+        precondition(r.completions == ["interrupted"] && !c.testState.busy)
+        c.testNotify("error", failure(true))
+        c.testNotify("turn/completed", ["turn": ["id": "turn-a", "status": "interrupted"]])
+        drain()
+        precondition(r.completions == ["interrupted"])
+        precondition(!r.connections.contains("重新连接 2/5"))
+    }
+    check("stop before turn id is known is immediate") { c, r in
+        c.testBegin(nil)
+        c.interruptTurn()
+        drain()
+        precondition(r.completions == ["interrupted"] && !c.testState.busy)
+        c.testNotify("turn/started", ["turn": ["id": "late-turn"]])
+        c.testNotify("turn/completed", ["turn": ["id": "late-turn", "status": "completed"]])
+        drain()
+        precondition(r.completions == ["interrupted"])
+    }
+    check("old turn and foreign thread cannot end or revive current task") { c, r in
+        c.testBegin()
+        c.testNotify("error", failure(false))
+        c.testBegin("turn-b")
+        c.testNotify("error", failure(true))
+        c.testNotify("error", failure(false, turn: "turn-b", thread: "foreign"))
+        c.testNotify("turn/completed", ["turn": ["id": "turn-a", "status": "completed"]])
+        drain()
+        precondition(c.testState.busy && c.testState.retries == 0 && r.completions == ["failed"])
+    }
+    check("warnings are nonterminal") { c, r in
+        c.testBegin()
+        c.testNotify("warning", ["message": "Model metadata not found"])
+        drain()
+        precondition(c.testState.busy && r.completions.isEmpty)
+    }
+    check("invalid credentials stop without pointless reconnects") { c, r in
+        c.testBegin()
+        var params = failure(true)
+        params["error"] = ["message": "Reconnecting... 1/5",
+                           "codexErrorInfo": ["responseStreamDisconnected": ["httpStatusCode": 401]]]
+        c.testNotify("error", params)
+        precondition(c.testState.stopping == "failed")
+        c.testNotify("turn/completed", ["turn": ["id": "turn-a", "status": "interrupted"]])
+        drain()
+        precondition(r.completions == ["failed"] && !r.connections.contains("重新连接 1/5"))
+    }
+    check("native pre-sampling compaction is reported inside the active turn") { c, r in
+        c.testBegin()
+        c.testNotify("item/started", ["threadId": "thread-a", "turnId": "turn-a", "item": ["type": "contextCompaction", "id": "compact-1"]])
+        c.testNotify("item/completed", ["threadId": "thread-a", "turnId": "turn-a", "item": ["type": "contextCompaction", "id": "compact-1"]])
+        drain()
+        precondition(r.events.contains("正在压缩上下文"))
+        precondition(r.events.contains("上下文压缩完成"))
+        precondition(c.testState.busy)
+    }
+    check("native imageView events expose the localized image activity") { c, r in
+        c.testBegin()
+        c.testNotify("item/started", ["threadId": "thread-a", "turnId": "turn-a",
+                                     "item": ["type": "imageView", "id": "img-1", "path": "/tmp/建模 截图.png"]])
+        drain()
+        precondition(r.events.contains("查看图片"))
+    }
+    _ = NSApplication.shared
+    NSApp.appearance = NSAppearance(named: .darkAqua)
+    let window = MainWindowController()
+    window.testPendingQueueUI()
+    print("PASS queued messages preserve order, scroll, delete independently and pause on interruption")
+    window.testConnectionUI()
+    drain()
+    print("PASS retry label, stop/send buttons, completion and marquee cleanup")
+    window.testRetryMessageUI()
+    drain()
+    print("PASS only the latest user message can be edited and retried")
+    window.testSidebarSelectionAndActivitySizing()
+    drain()
+    print("PASS selected history highlight, stable activity height and compact welcome")
+    let reasoningCard = ReasoningSummaryView(text: "点击整块卡片都能展开");
+    reasoningCard.frame = NSRect(x: 10, y: 10, width: 400, height: 80)
+    let hitTestHost = NSView(frame: NSRect(x: 0, y: 0, width: 500, height: 120))
+    hitTestHost.addSubview(reasoningCard)
+    for localPoint in [NSPoint(x: 4, y: 4), NSPoint(x: 200, y: 40), NSPoint(x: 396, y: 76)] {
+        let pointInHost = reasoningCard.convert(localPoint, to: hitTestHost)
+        precondition(reasoningCard.hitTest(pointInHost) === reasoningCard)
+    }
+    reasoningCard.testToggle()
+    precondition(reasoningCard.testIsExpanded)
+    reasoningCard.testToggle()
+    precondition(!reasoningCard.testIsExpanded)
+    print("PASS whole reasoning card hit target and toggle")
+    window.testLongHeaderTitleLayout()
+    drain()
+    print("PASS long header title stays on one line and truncates before API settings")
+    let temporary = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        .appendingPathComponent("筑水附件测试-\(UUID().uuidString)", isDirectory: true)
+    try! FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: temporary) }
+    let image = temporary.appendingPathComponent("平面图.png")
+    let audio = temporary.appendingPathComponent("说明.mp3")
+    let drawing = temporary.appendingPathComponent("设计 图纸.dwg")
+    let note = temporary.appendingPathComponent("说明.txt")
+    try! Data().write(to: image)
+    try! Data().write(to: audio)
+    try! Data("DWG".utf8).write(to: drawing)
+    try! Data("附件正文".utf8).write(to: note)
+    let inputs = window.testAttachmentInputs([image, audio, drawing, note, temporary], text: "分析附件")
+    precondition(inputs[0]["type"] as? String == "text")
+    precondition(inputs.contains { $0["type"] as? String == "localImage" && $0["path"] as? String == image.path })
+    precondition(inputs.contains { $0["type"] as? String == "localAudio" && $0["path"] as? String == audio.path })
+    precondition(inputs.contains { $0["type"] as? String == "mention" && $0["path"] as? String == drawing.path })
+    precondition(inputs.contains { $0["type"] as? String == "mention" && $0["path"] as? String == temporary.path })
+    precondition(inputs.contains { ($0["text"] as? String)?.contains("附件正文") == true })
+    let attachmentContext = inputs.compactMap { $0["text"] as? String }
+        .first { $0.contains("[筑水帮手附件上下文]") }
+    precondition(attachmentContext?.contains(drawing.path) == true)
+    precondition(attachmentContext?.contains("不要回答“没有收到附件”") == true)
+    print("PASS image, audio, DWG, text and folder attachment mapping with visible path context")
+    let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 160, pixelsHigh: 90,
+                                  bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                  isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    let previewFile = temporary.appendingPathComponent("建模 截图 #1.png")
+    try! bitmap.representation(using: .png, properties: [:])!.write(to: previewFile)
+    window.testImagePreviewUI(fileURL: previewFile)
+    drain()
+    print("PASS live/history image buttons, full-screen preview, Escape and missing files")
+    window.testComposerScrolling(imageURL: previewFile, documentURL: note)
+    drain()
+    print("PASS multiline sidebar titles and long composer scrolling at narrow/wide sizes with attachments")
+    print("\(passed + 8) connection, attachment, settings and UI tests passed")
+}
