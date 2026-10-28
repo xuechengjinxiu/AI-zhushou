@@ -38,7 +38,7 @@ def run_ui_checks(window) -> None:
                 window.input.insert("1.0", long_text)
                 pump_events()
                 window.fit_history_titles()
-                title = window.history_list.get(1)
+                title = window.history_list.get(window.history_row_ids.index("history-1"))
                 assert "\n" not in title and "\r" not in title and "\u2028" not in title
                 assert title.endswith("…"), title
                 assert not window.input_scrollbar.winfo_ismapped()

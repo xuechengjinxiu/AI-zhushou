@@ -10,6 +10,7 @@
 - 流式回复、可折叠思考摘要、可展开的命令与输出记录。
 - 图片、音频、文件和文件夹附件，图片预览与剪贴板粘贴。
 - 任务停止、调整方向、待处理消息队列，以及最多 3 个并行运行任务。
+- 任务中途提问：支持 1–3 个问题、选项或自由输入，回答后继续执行；可跳过，停止任务会关闭待答问题。macOS / Windows 均支持。
 - 可切换模型和推理强度；默认模型为 `glm-5.3-flash`。
 - 默认按需确认，也可由使用者切换到完全访问模式。
 
@@ -125,6 +126,8 @@ python -m unittest discover -s tests -v
 ```
 
 尚未下载运行时归档的纯源码检出会跳过本地归档校验测试；构建脚本仍会强制校验下载归档。Windows EXE 的运行验证须在 Windows 完成，macOS 上的源码 / Tk 测试不能替代它。
+
+`work/app-src/tests/probe_engine_questions.py` 使用本地模拟 Responses API 验证原生提问、自定义提问和历史恢复后的答案回传，不读取个人 API 设置或使用真实 Key。运行：`python3 work/app-src/tests/probe_engine_questions.py`。现有运行时已支持提问，无需为本功能升级；新任务提供 `ask_user` 工具，旧历史会话可使用已启用的原生 `request_user_input`。
 
 `work/app-src/tests/probe_engine_retry.py` 使用本地模拟接口测试引擎重试，不需要真实 Key。`probe_history_compaction.js` 是人工诊断工具，会读取当前本机配置并向模型服务发送请求，可能产生费用，不属于默认回归测试。
 

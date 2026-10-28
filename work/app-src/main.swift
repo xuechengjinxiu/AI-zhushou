@@ -2,11 +2,19 @@ import AppKit
 import Darwin
 import Foundation
 import PDFKit
+import CryptoKit
 import UniformTypeIdentifiers
 
 // MARK: - Small JSON helpers
 
 typealias JSON = [String: Any]
+
+private func canonicalHistoryWorkspace(_ path: String?) -> String {
+    let general = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("CodexGLM/GeneralWorkspace").standardizedFileURL.path
+    guard let path, !path.isEmpty, path != "通用会话" else { return general }
+    return URL(fileURLWithPath: path).standardizedFileURL.path
+}
 
 private let availableModels: [(id: String, title: String)] = [
     ("glm-5.3-flash", "GLM 5.3 Flash"),
@@ -62,17 +70,35 @@ private struct PendingDirection {
     let imageURLs: [URL]
 }
 
+// Keep a recoverable copy when an image is first displayed, including tool screenshots.
+private func archivedImageURL(_ original: URL) -> URL {
+    guard let base = try? FileManager.default.url(for: .applicationSupportDirectory,
+        in: .userDomainMask, appropriateFor: nil, create: true) else { return original }
+    let directory = base.appendingPathComponent("CodexGLM/ImageHistory", isDirectory: true)
+    if original.deletingLastPathComponent().standardizedFileURL == directory.standardizedFileURL { return original }
+    let key = SHA256.hash(data: Data(original.standardizedFileURL.path.utf8))
+        .map { String(format: "%02x", $0) }.joined()
+    let saved = directory.appendingPathComponent(key + "." + (original.pathExtension.isEmpty ? "png" : original.pathExtension))
+    if FileManager.default.fileExists(atPath: saved.path) { return saved }
+    guard FileManager.default.fileExists(atPath: original.path) else { return original }
+    do {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: original, to: saved)
+        return saved
+    } catch { return original }
+}
+
 private func localImageURL(path: String?, workspace: URL?) -> URL? {
     guard let path, !path.isEmpty else { return nil }
     if path.hasPrefix("file://") {
         guard let url = URL(string: path), url.isFileURL,
               url.host == nil || url.host == "" || url.host == "localhost" else { return nil }
-        return url.standardizedFileURL
+        return archivedImageURL(url.standardizedFileURL)
     }
     guard !path.contains("://") else { return nil }
     let expanded = (path as NSString).expandingTildeInPath
-    if expanded.hasPrefix("/") { return URL(fileURLWithPath: expanded).standardizedFileURL }
-    return workspace?.appendingPathComponent(expanded).standardizedFileURL
+    if expanded.hasPrefix("/") { return archivedImageURL(URL(fileURLWithPath: expanded).standardizedFileURL) }
+    return workspace.map { archivedImageURL($0.appendingPathComponent(expanded).standardizedFileURL) }
 }
 
 private func imageThumbnailSize(_ image: NSImage?) -> NSSize {
@@ -544,6 +570,41 @@ final class ImageGenerationService {
     }
 }
 
+// Shared question format for the native request and the default-mode dynamic tool.
+private let userQuestionInstructions = "当缺少会显著影响结果的信息、偏好或范围且无法从上下文推断时，优先调用 ask_user 工具向用户提问；如果没有该工具而提供了 request_user_input，则使用后者。每次 1 到 3 个简短问题，尽量给出 2 到 3 个清晰选项，并允许自由输入。常规实现细节自行决定，不要反复询问已回答的问题。收到回答后继续原任务；跳过表示用户未提供答案，不代表批准或同意。"
+private let desktopAgentInstructions = userQuestionInstructions + "\n" + """
+当用户要求生成、绘制或创作图片时，调用 generate_image 工具。工具会将成品保存到当前工作区并返回绝对路径。不要用代码或 SVG 替代用户明确要求的图片生成。
+用户可以通过附件发送本地文件或文件夹。图片和音频会作为专用输入提供；其他附件会以 mention 提供名称和绝对路径。需要了解附件内容时，主动使用可用文件或命令工具读取该路径，路径可能包含空格或中文。对于 PDF、Office、CAD、视频、压缩包等格式，先检查文件类型并尝试本机可用解析工具；没有解析能力时明确说明具体限制，不要只根据文件名猜测内容，也不要声称没有收到附件。
+当用户消息包含“[筑水帮手附件上下文]”时，表示桌面端已经确认其中列出的本地路径存在且可读。必须先使用文件或命令工具检查这些绝对路径，再判断格式解析能力；不得在未检查路径前声称没有收到文件或要求用户重新上传。
+
+"""
+private let userQuestionTool: JSON = [
+    "type": "function", "name": "ask_user",
+    "description": "在执行任务途中向用户提出 1 到 3 个问题，可提供选项。等待用户回答后继续任务。",
+    "inputSchema": ["type": "object", "properties": [
+        "questions": ["type": "array", "minItems": 1, "maxItems": 3,
+            "items": ["type": "object", "properties": [
+                "id": ["type": "string"], "header": ["type": "string"],
+                "question": ["type": "string"],
+                "options": ["type": "array", "maxItems": 4, "items": [
+                    "type": "object", "properties": ["label": ["type": "string"], "description": ["type": "string"]],
+                    "required": ["label"], "additionalProperties": false
+                ]]
+            ], "required": ["id", "question"], "additionalProperties": false]
+        ]
+    ], "required": ["questions"], "additionalProperties": false]
+]
+
+private func validUserQuestions(_ params: JSON) -> [JSON]? {
+    guard let questions = params["questions"] as? [JSON], (1...3).contains(questions.count) else { return nil }
+    var ids = Set<String>()
+    for question in questions {
+        guard let id = question["id"] as? String, !id.isEmpty, ids.insert(id).inserted,
+              let text = question["question"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+    }
+    return questions
+}
+
 final class AppServerClient {
     weak var delegate: AppServerClientDelegate?
 
@@ -564,6 +625,8 @@ final class AppServerClient {
     private var threadRollbackCompletion: ((Result<JSON, Error>) -> Void)?
     private var threadRevertID: Int?
     private var threadRevertCompletion: ((Result<JSON, Error>) -> Void)?
+    private var threadMutationWatchdog: DispatchWorkItem?
+    private let threadMutationTimeout: TimeInterval = 10
     private var threadDeleteID: Int?
     private var threadDeleteThreadID: String?
     private var threadID: String?
@@ -581,6 +644,7 @@ final class AppServerClient {
     private var commandDetails: [String: (command: String, output: String)] = [:]
     private var activeCommandItemID: String?
     private var pendingServerRequests = Set<String>()
+    private var pendingUserQuestions: [String: Bool] = [:]
     private var stopStatus: String?
     private var watchdog: DispatchWorkItem?
     private var watchdogToken = UUID()
@@ -589,7 +653,17 @@ final class AppServerClient {
     private var apiOrigin = defaultAPIOrigin
     private var model = "glm-5.3-flash"
     private var reasoningEffort = defaultReasoningEffort
-    var canSendTurn: Bool { process?.isRunning == true && threadID != nil }
+    #if CONNECTION_TESTS
+    var testResponses: [JSON] = []
+    var testReady = false
+    var testRequests: [(method: String, params: JSON)] = []
+    #endif
+    var canSendTurn: Bool {
+        #if CONNECTION_TESTS
+        if testReady { return threadID != nil }
+        #endif
+        return process?.isRunning == true && threadID != nil
+    }
     var canSteerTurn: Bool { process?.isRunning == true && turnInProgress && activeTurnID != nil }
     fileprivate var executionMode: ExecutionMode = .ask
     private var appServerURL: URL? {
@@ -665,6 +739,7 @@ final class AppServerClient {
 
     func stop() {
         cancelWatchdog()
+        cancelThreadMutationWatchdog()
         turnInProgress = false
         turnStartID = nil
         retryCount = 0
@@ -673,6 +748,7 @@ final class AppServerClient {
         commandDetails.removeAll()
         activeCommandItemID = nil
         pendingServerRequests.removeAll()
+        pendingUserQuestions.removeAll()
         closedTurnIDs.removeAll()
         if let process, process.isRunning {
             process.terminationHandler = nil
@@ -702,7 +778,17 @@ final class AppServerClient {
     }
 
     func sendTurn(_ items: [JSON], model: String) {
-        guard let threadID, !items.isEmpty else {
+        guard !items.isEmpty else { return }
+        startTurn(items, model: model)
+    }
+
+    func continueTurn(model: String) {
+        // Empty input starts inference from the saved context without a user message.
+        startTurn([], model: model)
+    }
+
+    private func startTurn(_ items: [JSON], model: String) {
+        guard let threadID else {
             emitActivity("还没有准备好会话", detail: "请等待 App Server 上线", error: true)
             return
         }
@@ -714,6 +800,7 @@ final class AppServerClient {
         activeTurnID = nil
         blockingItems.removeAll()
         pendingServerRequests.removeAll()
+        pendingUserQuestions.removeAll()
         emitBeginTurn()
         armWatchdog(seconds: agentWatchdogSeconds)
         turnStartID = sendRequest(method: "turn/start", params: [
@@ -727,7 +814,12 @@ final class AppServerClient {
     }
 
     func rollbackLastTurn(completion: @escaping (Result<JSON, Error>) -> Void) {
-        guard let threadID, process?.isRunning == true, !turnInProgress,
+        #if CONNECTION_TESTS
+        let isConnected = testReady || process?.isRunning == true
+        #else
+        let isConnected = process?.isRunning == true
+        #endif
+        guard let threadID, isConnected, !turnInProgress,
               threadRollbackID == nil, threadRevertID == nil else {
             completion(.failure(NSError(domain: "筑水帮手", code: -2,
                                         userInfo: [NSLocalizedDescriptionKey: "当前会话暂时不能重新提交"])))
@@ -740,11 +832,35 @@ final class AppServerClient {
                 "beforeTurnId": lastCompletedTurnID
             ])
         } else {
+            threadRollbackCompletion = completion
             threadRollbackID = sendRequest(method: "thread/rollback", params: [
                 "threadId": threadID,
                 "numTurns": 1
             ])
         }
+        armThreadMutationWatchdog()
+    }
+
+    private func armThreadMutationWatchdog() {
+        cancelThreadMutationWatchdog()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.threadRollbackID != nil || self.threadRevertID != nil else { return }
+            self.threadMutationWatchdog = nil
+            self.threadRollbackID = nil
+            self.threadRevertID = nil
+            let completion = self.threadRollbackCompletion ?? self.threadRevertCompletion
+            self.threadRollbackCompletion = nil
+            self.threadRevertCompletion = nil
+            completion?(.failure(NSError(domain: "筑水帮手", code: -5,
+                                         userInfo: [NSLocalizedDescriptionKey: "重新提交请求超时，连接没有响应。请检查 API 配置后重试。"])))
+        }
+        threadMutationWatchdog = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + threadMutationTimeout, execute: work)
+    }
+
+    private func cancelThreadMutationWatchdog() {
+        threadMutationWatchdog?.cancel()
+        threadMutationWatchdog = nil
     }
 
     func steerTurn(_ items: [JSON]) {
@@ -771,6 +887,8 @@ final class AppServerClient {
         // Stopping is immediate from the user's perspective. The old app-server
         // is replaced so a disconnected stream or stuck tool cannot keep this
         // thread in a phantom running state.
+        // Do not allow a quick Continue click to send to the outgoing server.
+        threadID = nil
         finishTurn("interrupted")
         guard let oldProcess else { return }
 
@@ -867,6 +985,7 @@ final class AppServerClient {
         stopStatus = nil
         blockingItems.removeAll()
         pendingServerRequests.removeAll()
+        pendingUserQuestions.removeAll()
         emitComplete(status)
         if let message { emitActivity("任务已结束", detail: message, error: status == "failed") }
     }
@@ -921,8 +1040,26 @@ final class AppServerClient {
         sendResponse(id: requestID, result: result)
     }
 
-    func respondToUserInput(_ requestID: Any, questionID: String, answer: String) {
-        sendResponse(id: requestID, result: ["answers": [questionID: ["answers": [answer]]]])
+    func respondToUserInput(_ requestID: Any, answers: JSON) {
+        let key = stringValue(requestID) ?? ""
+        guard let dynamic = pendingUserQuestions.removeValue(forKey: key) else { return }
+        if dynamic {
+            let text = prettyJSON(["answers": answers])
+            sendResponse(id: requestID, result: ["success": true, "contentItems": [["type": "inputText", "text": text]]])
+        } else {
+            sendResponse(id: requestID, result: ["answers": answers])
+        }
+    }
+
+    private func requestUserQuestions(id: Any, params: JSON, dynamic: Bool) {
+        guard validUserQuestions(params) != nil else {
+            sendResponse(id: id, result: dynamic
+                ? ["success": false, "contentItems": [["type": "inputText", "text": "问题格式无效：提供 1 到 3 个具有唯一 id 和 question 的问题。"]]]
+                : ["answers": [:]])
+            return
+        }
+        pendingUserQuestions[stringValue(id) ?? ""] = dynamic
+        emitServerRequest(id: id, method: "local/userQuestions", params: params)
     }
 
     private func makeCodexHome(model: String, apiOrigin: String) throws -> URL {
@@ -943,6 +1080,7 @@ final class AppServerClient {
         [features]
         code_mode_host = true
         remote_compaction_v2 = false
+        default_mode_request_user_input = true
 
         [model_providers.glm]
         name = "Compatible API"
@@ -959,6 +1097,9 @@ final class AppServerClient {
 
     @discardableResult
     private func sendRequest(method: String, params: JSON) -> Int {
+        #if CONNECTION_TESTS
+        testRequests.append((method, params))
+        #endif
         let id = nextID
         nextID += 1
         sendRaw(["method": method, "id": id, "params": params])
@@ -970,6 +1111,9 @@ final class AppServerClient {
     }
 
     private func sendResponse(id: Any, result: JSON) {
+        #if CONNECTION_TESTS
+        testResponses.append(["id": id, "result": result])
+        #endif
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             if self.pendingServerRequests.remove(stringValue(id) ?? "") != nil {
@@ -1017,11 +1161,15 @@ final class AppServerClient {
         if let method = message["method"] as? String {
             let params = message["params"] as? JSON ?? [:]
             if let id = message["id"] {
+                if let thread = stringValue(params["threadId"]), thread != threadID { return }
+                if let turn = stringValue(params["turnId"]), closedTurnIDs.contains(turn) || (activeTurnID != nil && turn != activeTurnID) { return }
                 if turnInProgress {
                     pendingServerRequests.insert(stringValue(id) ?? "")
                     updateModelWatchdog()
                 }
-                if method == "item/tool/call" {
+                if method == "item/tool/requestUserInput" {
+                    requestUserQuestions(id: id, params: params, dynamic: false)
+                } else if method == "item/tool/call" {
                     handleDynamicToolCall(id: id, params: params)
                 } else {
                     emitServerRequest(id: id, method: method, params: params)
@@ -1049,8 +1197,10 @@ final class AppServerClient {
                         "threadId": threadID,
                         "beforeTurnId": lastCompletedTurnID
                     ])
+                    armThreadMutationWatchdog()
                     return
                 }
+                cancelThreadMutationWatchdog()
                 threadRollbackID = nil
                 let completion = threadRollbackCompletion
                 threadRollbackCompletion = nil
@@ -1066,8 +1216,10 @@ final class AppServerClient {
                         "threadId": threadID ?? "",
                         "numTurns": 1
                     ])
+                    armThreadMutationWatchdog()
                     return
                 }
+                cancelThreadMutationWatchdog()
                 threadRevertID = nil
                 let completion = threadRevertCompletion
                 threadRevertCompletion = nil
@@ -1120,12 +1272,9 @@ final class AppServerClient {
                     "modelProvider": "glm",
                     "approvalPolicy": executionMode.approvalPolicy,
                     "sandbox": executionMode.sandbox,
-                    "developerInstructions": """
-                    当用户要求生成、绘制或创作图片时，调用 generate_image 工具。工具会将成品保存到当前工作区并返回绝对路径。不要用代码或 SVG 替代用户明确要求的图片生成。
-                    用户可以通过附件发送本地文件或文件夹。图片和音频会作为专用输入提供；其他附件会以 mention 提供名称和绝对路径。需要了解附件内容时，主动使用可用文件或命令工具读取该路径，路径可能包含空格或中文。对于 PDF、Office、CAD、视频、压缩包等格式，先检查文件类型并尝试本机可用解析工具；没有解析能力时明确说明具体限制，不要只根据文件名猜测内容，也不要声称没有收到附件。
-                    当用户消息包含“[筑水帮手附件上下文]”时，表示桌面端已经确认其中列出的本地路径存在且可读。必须先使用文件或命令工具检查这些绝对路径，再判断格式解析能力；不得在未检查路径前声称没有收到文件或要求用户重新上传。
-                    """,
+                    "developerInstructions": desktopAgentInstructions,
                     "dynamicTools": [
+                        userQuestionTool,
                         [
                             "type": "function",
                             "name": "generate_image",
@@ -1173,12 +1322,14 @@ final class AppServerClient {
                       let result = message["result"] as? JSON,
                       let thread = result["thread"] as? JSON,
                       let rolledBackID = stringValue(thread["id"]) {
+                cancelThreadMutationWatchdog()
                 threadID = rolledBackID
                 threadRollbackID = nil
                 let completion = threadRollbackCompletion
                 threadRollbackCompletion = nil
                 completion?(.success(thread))
             } else if idNumber == threadRevertID {
+                cancelThreadMutationWatchdog()
                 threadRevertID = nil
                 let completion = threadRevertCompletion
                 threadRevertCompletion = nil
@@ -1204,6 +1355,7 @@ final class AppServerClient {
                       let newThreadID = stringValue(thread["id"]) {
                 threadID = newThreadID
                 emitStarted()
+                refreshHistory()
             }
         }
     }
@@ -1215,6 +1367,7 @@ final class AppServerClient {
         }
         threadResumeID = sendRequest(method: "thread/resume", params: [
             "threadId": id,
+            "developerInstructions": desktopAgentInstructions,
             "model": model,
             "modelProvider": "glm",
             "approvalPolicy": executionMode.approvalPolicy,
@@ -1251,6 +1404,10 @@ final class AppServerClient {
             arguments = [:]
         }
 
+        if tool == "ask_user" {
+            requestUserQuestions(id: id, params: arguments, dynamic: true)
+            return
+        }
         let outputRoot = URL(fileURLWithPath: workspace, isDirectory: true)
         guard tool == "generate_image" else {
             sendResponse(id: id, result: [
@@ -1310,6 +1467,14 @@ final class AppServerClient {
         }
         if stopStatus != nil && method != "turn/completed" && method != "turn/started" { return }
         switch method {
+        case "serverRequest/resolved":
+            if let id = params["requestId"] {
+                let key = stringValue(id) ?? ""
+                pendingUserQuestions.removeValue(forKey: key)
+                pendingServerRequests.remove(key)
+                updateModelWatchdog()
+                emitServerRequest(id: id, method: "local/userQuestionsResolved", params: [:])
+            }
         case "turn/started":
             if let turn = params["turn"] as? JSON {
                 activeTurnID = stringValue(turn["id"])
@@ -1465,6 +1630,25 @@ final class AppServerClient {
     private func emitStop(_ reason: String) { DispatchQueue.main.async { [weak self] in self?.delegate?.appServerDidStop(reason) } }
 
     #if CONNECTION_TESTS
+    func testSetReady(_ ready: Bool) { testReady = ready; threadID = "thread-a" }
+    func testRollbackLastTurn(completion: @escaping (Result<JSON, Error>) -> Void) {
+        testReady = true
+        threadID = "thread-a"
+        rollbackLastTurn(completion: completion)
+    }
+    func testSetLastCompletedTurn(_ id: String?) { lastCompletedTurnID = id }
+    func testCompleteRevert() {
+        guard let threadRevertID else { return }
+        handle(["id": threadRevertID,
+                "result": ["thread": ["id": "thread-a", "turns": []]]])
+    }
+    func testCompleteRollback() {
+        guard let threadRollbackID else { return }
+        handle(["id": threadRollbackID,
+                "result": ["thread": ["id": "thread-a", "turns": []]]])
+    }
+    func testFireThreadMutationWatchdog() { threadMutationWatchdog?.perform() }
+    var testHasThreadMutationWatchdog: Bool { threadMutationWatchdog != nil }
     func testBegin(_ turn: String? = "turn-a") {
         threadID = "thread-a"
         sendTurn([["type": "text", "text": "test"]], model: "glm-5.3-flash")
@@ -1478,6 +1662,7 @@ final class AppServerClient {
     }
     func testFireWatchdog() { watchdog?.perform() }
     func testConsume(_ data: Data) { consume(data) }
+    func testReceive(_ message: JSON) { handle(message) }
     var testState: (busy: Bool, retries: Int, stopping: String?, hasWatchdog: Bool) {
         (turnInProgress, retryCount, stopStatus, watchdog != nil)
     }
@@ -1666,6 +1851,7 @@ final class MessageBubble: NSBox {
     #if CONNECTION_TESTS
     var testRetryEnabled: Bool { retryEnabled }
     var testIsEditing: Bool { !editorContainer.isHidden }
+    var testIsRetryPending: Bool { !retryButton.isEnabled }
     func testBeginEditing() { beginEditing() }
     #endif
 
@@ -1739,9 +1925,9 @@ final class ActivityRow: NSBox {
         stack.setContentCompressionResistancePriority(.required, for: .vertical)
         titleLabel.setContentCompressionResistancePriority(.required, for: .vertical)
         if let detailLabel { stack.addArrangedSubview(detailLabel) }
-        if let imageURL {
+        if let imageURL, let loadedImage = NSImage(contentsOf: imageURL) {
             let imageView = NSImageView()
-            imageView.image = NSImage(contentsOf: imageURL)
+            imageView.image = loadedImage
             imageView.imageScaling = .scaleProportionallyUpOrDown
             imageView.imageFrameStyle = .none
             imageView.toolTip = imageURL.path
@@ -1761,6 +1947,11 @@ final class ActivityRow: NSBox {
             imageView.heightAnchor.constraint(equalTo: imageView.widthAnchor, multiplier: ratio).isActive = true
             preferredWidth.isActive = true
             imageView.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(viewImage)))
+        }
+        if let imageURL, NSImage(contentsOf: imageURL) == nil {
+            let missing = NSTextField(wrappingLabelWithString: "图片文件已失效，无法恢复原图：" + imageURL.lastPathComponent)
+            missing.textColor = .secondaryLabelColor
+            stack.addArrangedSubview(missing)
         }
         contentView!.addSubview(stack)
         contentView!.wantsLayer = true
@@ -1989,7 +2180,7 @@ final class ReasoningSummaryView: NSBox {
 
 final class HistoryButton: NSButton {
     let historyThreadID: String
-    private let fullTitle: String
+    private var fullTitle: String
     private(set) var isCurrentHistory = false
     private let runningIndicator = NSProgressIndicator()
 
@@ -2042,6 +2233,14 @@ final class HistoryButton: NSButton {
         setAccessibilityLabel(current ? "当前会话：\(fullTitle)" : fullTitle)
     }
 
+    func updateTitle(_ title: String) {
+        let value = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard value != fullTitle else { return }
+        fullTitle = value
+        self.title = "      " + value.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        setCurrent(isCurrentHistory)
+    }
+
     func setRunning(_ running: Bool) {
         if running { runningIndicator.startAnimation(nil) }
         else { runningIndicator.stopAnimation(nil) }
@@ -2061,6 +2260,7 @@ private final class RunningTaskRegistry {
 
     func setRunning(_ running: Bool, threadID: String?) {
         guard let threadID, !threadID.isEmpty else { return }
+        guard threadIDs.contains(threadID) != running else { return }
         if running { threadIDs.insert(threadID) } else { threadIDs.remove(threadID) }
         NotificationCenter.default.post(name: .taskRunningStateChanged, object: nil)
     }
@@ -2081,7 +2281,7 @@ final class ProjectHistoryGroup: NSObject {
 }
 
 final class ProjectHistoryActionButton: NSButton {
-    let group: ProjectHistoryGroup
+    var group: ProjectHistoryGroup
 
     init(group: ProjectHistoryGroup) {
         self.group = group
@@ -2097,6 +2297,19 @@ final class ProjectHistoryActionButton: NSButton {
 }
 
 final class ProjectHistoryHeader: NSBox {
+    private var actionButtons: [ProjectHistoryActionButton] = []
+    private var nameLabel: RoundedLabel?
+
+    func update(group: ProjectHistoryGroup, active: Bool) {
+        actionButtons.forEach { $0.group = group }
+        setActive(active)
+    }
+
+    func setActive(_ active: Bool) {
+        fillColor = active ? NSColor(calibratedWhite: 0.20, alpha: 1) : .clear
+        nameLabel?.font = .systemFont(ofSize: 12, weight: active ? .medium : .regular)
+    }
+
     init(group: ProjectHistoryGroup, active: Bool, target: AnyObject) {
         super.init(frame: .zero)
         titlePosition = .noTitle
@@ -2131,6 +2344,9 @@ final class ProjectHistoryHeader: NSBox {
         compose.toolTip = group.isGeneral ? "新建通用任务" : "在此项目中新建任务"
         compose.target = target
         compose.action = #selector(MainWindowController.newTaskInProject(_:))
+
+        actionButtons = [more, compose]
+        nameLabel = title
 
         for view in [folder, title, more, compose] { contentView!.addSubview(view) }
         NSLayoutConstraint.activate([
@@ -2184,7 +2400,13 @@ final class GeneratedImageView: NSBox {
         imageView.translatesAutoresizingMaskIntoConstraints = false
         imageView.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(viewImage)))
 
-        let stack = NSStackView(views: [imageView])
+        let stack = NSStackView(views: imageView.image == nil ? [] : [imageView])
+        if imageView.image == nil {
+            let missing = NSTextField(wrappingLabelWithString: "图片文件已失效，无法恢复原图：" + fileURL.lastPathComponent)
+            missing.textColor = .secondaryLabelColor
+            stack.addArrangedSubview(missing)
+            missing.widthAnchor.constraint(lessThanOrEqualToConstant: 360).isActive = true
+        }
         stack.orientation = .vertical
         stack.alignment = .centerX
         stack.spacing = 9
@@ -2351,18 +2573,156 @@ private final class ImagePreviewController: NSWindowController {
 
 // MARK: - Main window
 
-final class MainWindowController: NSWindowController, AppServerClientDelegate, NSTextViewDelegate, NSSplitViewDelegate {
+private final class UserQuestionCard: NSBox {
+    private let questions: [JSON]
+    private var fields: [NSTextField] = []
+    private var optionGroups: [[NSButton]] = []
+    private let sendButton = NSButton(title: "发送", target: nil, action: nil)
+    private let skipButton = NSButton(title: "跳过", target: nil, action: nil)
+    private let stateLabel = NSTextField(labelWithString: "问题 · 等待你的回答")
+    var onSubmit: ((JSON, String) -> Void)?
+
+    init(questions: [JSON]) {
+        self.questions = questions
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        setContentHuggingPriority(.defaultLow, for: .horizontal)
+        setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        boxType = .custom
+        titlePosition = .noTitle
+        cornerRadius = 14
+        fillColor = .controlBackgroundColor
+        borderColor = .separatorColor
+        contentViewMargins = NSSize(width: 16, height: 14)
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 10
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        contentView!.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: contentView!.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: contentView!.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: contentView!.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: contentView!.bottomAnchor)
+        ])
+        stack.addArrangedSubview(stateLabel)
+        for question in questions {
+            let label = NSTextField(wrappingLabelWithString: stringValue(question["question"]) ?? "")
+            stack.addArrangedSubview(label)
+            label.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            var buttons: [NSButton] = []
+            for option in (question["options"] as? [JSON] ?? []).prefix(4) {
+                guard let title = option["label"] as? String else { continue }
+                let button = NSButton(radioButtonWithTitle: title, target: self, action: #selector(selectOption(_:)))
+                button.toolTip = option["description"] as? String
+                button.setButtonType(.switch)
+                button.lineBreakMode = .byTruncatingTail
+                stack.addArrangedSubview(button)
+                button.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor).isActive = true
+                buttons.append(button)
+            }
+            optionGroups.append(buttons)
+            let field: NSTextField = question["isSecret"] as? Bool == true ? NSSecureTextField() : NSTextField()
+            field.placeholderString = "或自行填写回复"
+            stack.addArrangedSubview(field)
+            field.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            fields.append(field)
+        }
+        sendButton.target = self
+        sendButton.action = #selector(submitAnswers)
+        sendButton.bezelStyle = .rounded
+        skipButton.target = self
+        skipButton.action = #selector(skipAnswers)
+        skipButton.bezelStyle = .rounded
+        stack.addArrangedSubview(NSStackView(views: [skipButton, sendButton]))
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    @objc private func selectOption(_ sender: NSButton) {
+        for group in optionGroups where group.contains(sender) {
+            group.forEach { $0.state = $0 === sender ? .on : .off }
+        }
+    }
+    @objc private func submitAnswers() { submit(skip: false) }
+    @objc private func skipAnswers() { submit(skip: true) }
+    private func submit(skip: Bool) {
+        guard onSubmit != nil else { return }
+        var answers: JSON = [:]
+        var summary: [String] = []
+        for (index, question) in questions.enumerated() {
+            let text = fields[index].stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let selected = optionGroups[index].first { $0.state == .on }?.title ?? ""
+            let answer = skip ? "" : (text.isEmpty ? selected : text)
+            if !skip && answer.isEmpty {
+                stateLabel.stringValue = "请回答所有问题，或选择跳过"
+                return
+            }
+            answers[question["id"] as! String] = ["answers": answer.isEmpty ? [] : [answer]]
+            summary.append(question["isSecret"] as? Bool == true ? "已填写私密回答" : answer)
+        }
+        let callback = onSubmit
+        finish(skip ? "已跳过 · 未提供答案" : "已回答 · 继续任务")
+        callback?(answers, skip ? "已跳过问题" : summary.joined(separator: "；"))
+    }
+    #if CONNECTION_TESTS
+    static func testInteractions() {
+        let questions: [JSON] = [
+            ["id": "style", "question": "沟通方式？", "options": [["label": "简短直接"], ["label": "多解释一点"]]],
+            ["id": "scope", "question": "范围？"]
+        ]
+        let card = UserQuestionCard(questions: questions)
+        var results: [JSON] = []
+        card.onSubmit = { answers, _ in results.append(answers) }
+        card.submit(skip: false)
+        precondition(results.isEmpty) // Never submit an implicit default.
+        card.optionGroups[0][0].state = .on
+        card.selectOption(card.optionGroups[0][0])
+        card.fields[1].stringValue = "只改当前项目"
+        card.submit(skip: false)
+        precondition((results[0]["style"] as? JSON)?["answers"] as? [String] == ["简短直接"])
+        precondition((results[0]["scope"] as? JSON)?["answers"] as? [String] == ["只改当前项目"])
+        precondition(!card.sendButton.isEnabled && !card.fields[0].isEnabled)
+        card.submit(skip: false)
+        precondition(results.count == 1)
+        let skipped = UserQuestionCard(questions: questions)
+        skipped.onSubmit = { answers, _ in results.append(answers) }
+        skipped.submit(skip: true)
+        precondition((results[1]["style"] as? JSON)?["answers"] as? [String] == [])
+        let custom = UserQuestionCard(questions: [questions[0]])
+        custom.optionGroups[0][0].state = .on
+        custom.fields[0].stringValue = "自定义方式"
+        custom.onSubmit = { answers, _ in results.append(answers) }
+        custom.submit(skip: false)
+        precondition((results[2]["style"] as? JSON)?["answers"] as? [String] == ["自定义方式"])
+    }
+    #endif
+    func finish(_ state: String) {
+        onSubmit = nil
+        stateLabel.stringValue = state
+        sendButton.isEnabled = false
+        skipButton.isEnabled = false
+        fields.forEach { $0.isEnabled = false }
+        optionGroups.flatMap { $0 }.forEach { $0.isEnabled = false }
+    }
+}
+
+final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewDelegate, NSSplitViewDelegate {
+    private(set) var conversationView: NSView!
+    var window: NSWindow?
     private let imagePreviewController = ImagePreviewController()
     private let apiSettingsStore = LocalAPISettingsStore()
     private let client = AppServerClient()
     var requestNewTaskWindow: ((URL?) -> Void)?
     var requestHistoryWindow: ((String, URL?) -> Void)?
+    var historyDidUpdate: (([JSON]) -> Void)?
+    var historyDidDelete: ((String) -> Void)?
     private let startupWorkspaceURL: URL?
-    private let startupThreadID: String?
+    private var startupThreadID: String?
     private var apiKey: String?
     private var apiOrigin = defaultAPIOrigin
     private var workspaceURL: URL?
     private var threadID: String?
+    private var historyPreview: String?
     var activeThreadID: String? { threadID ?? startupThreadID }
     private var isBusy = false
     private var isPaused = false
@@ -2395,6 +2755,9 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
     private var deferredHistoryEntries: [HistoryDisplayEntry] = []
     private weak var olderMessagesButton: NSButton?
     private var historyButtons: [HistoryButton] = []
+    private var historyHeaders: [String: ProjectHistoryHeader] = [:]
+    private let emptyHistoryLabel = RoundedLabel("暂无历史会话", color: .tertiaryLabelColor, size: 11)
+    private var historyRows: [(id: String, title: String, cwd: String)] = []
     private let initialHistoryEntryLimit = 40
     private let historyEntryBatchSize = 30
     private let maximumExtractedDocumentCharacters = 120_000
@@ -2407,6 +2770,7 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
     private weak var apiSettingsButton: NSButton?
     private let inspectorModel = RoundedLabel("GLM 5.3 Flash\nResponses API · 官方 App Server", color: .secondaryLabelColor, size: 11)
     private let statusLabel = RoundedLabel("● 未连接", color: .systemOrange, size: 12)
+    private var questionCards: [String: UserQuestionCard] = [:]
     private let messagesStack = NSStackView()
     private let activitiesStack = NSStackView()
     private let historyStack = NSStackView()
@@ -2435,18 +2799,22 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
     private let pendingDirectionDeleteButton = NSButton(title: "清空", target: nil, action: nil)
     private var pendingDirectionHeight: NSLayoutConstraint?
     private let removeProjectButton = NSButton(title: "移除当前项目", target: nil, action: nil)
-    init(workspaceURL: URL? = nil, resumeThreadID: String? = nil) {
+    init(hostWindow: NSWindow? = nil, workspaceURL: URL? = nil, resumeThreadID: String? = nil) {
         startupWorkspaceURL = workspaceURL
+        self.workspaceURL = workspaceURL
         startupThreadID = resumeThreadID
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1380, height: 860),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                              backing: .buffered,
-                              defer: false)
-        window.title = "筑水帮手"
-        window.minSize = NSSize(width: 1025, height: 650)
-        window.collectionBehavior = [.canJoinAllSpaces]
-        window.isReleasedWhenClosed = false
-        super.init(window: window)
+        let testWindow = hostWindow == nil ? NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1380, height: 860),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered, defer: false) : nil
+        window = hostWindow ?? testWindow
+        conversationView = hostWindow == nil
+            ? testWindow!.contentView!
+            : NSView(frame: NSRect(x: 0, y: 0, width: 1380, height: 860))
+        conversationView.autoresizingMask = [.width, .height]
+        conversationView.wantsLayer = true
+        conversationView.layer?.backgroundColor = NSColor(calibratedWhite: 0.055, alpha: 1).cgColor
+        super.init()
         client.delegate = self
         buildUI()
         NotificationCenter.default.addObserver(self,
@@ -2492,7 +2860,7 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
         composer.paste(nil)
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.window?.contentView?.layoutSubtreeIfNeeded()
+            self.conversationView.layoutSubtreeIfNeeded()
             NSLog("CodexGLM clipboard test: count=%d previewHidden=%d pasteboardTypes=%@",
                   self.attachments.count,
                   self.attachmentCardsScroll.isHidden ? 1 : 0,
@@ -2530,7 +2898,7 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.window?.contentView?.layoutSubtreeIfNeeded()
+            self.conversationView.layoutSubtreeIfNeeded()
             NSLog("CodexGLM attachment test: count=%d previewHidden=%d composerTop=%.0f inputHeight=%.0f",
                   self.attachments.count,
                   self.attachmentCardsScroll.isHidden ? 1 : 0,
@@ -2574,8 +2942,8 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
         }
         DispatchQueue.main.async { [weak self] in
             guard let self, let window = self.window else { return }
-            window.contentView?.layoutSubtreeIfNeeded()
-            let fitting = window.contentView?.fittingSize ?? .zero
+            self.conversationView.layoutSubtreeIfNeeded()
+            let fitting = self.conversationView.fittingSize
             NSLog("CodexGLM layout test: frame=%.0fx%.0f min=%.0fx%.0f fitting=%.0fx%.0f",
                   window.frame.width, window.frame.height,
                   window.minSize.width, window.minSize.height,
@@ -2593,7 +2961,7 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
     }
 
     private func buildUI() {
-        guard let content = window?.contentView else { return }
+        guard let content = conversationView else { return }
         content.wantsLayer = true
         content.layer?.backgroundColor = NSColor(calibratedWhite: 0.055, alpha: 1).cgColor
 
@@ -3531,51 +3899,103 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
     }
 
     private func updateHistory(_ threads: [JSON]) {
-        historyStack.arrangedSubviews.forEach { historyStack.removeArrangedSubview($0); $0.removeFromSuperview() }
-        historyButtons.removeAll()
-        let generalPath = try? generalWorkspaceURL().path
-        var workspaceOrder: [String] = []
-        var groupedThreads: [String: [JSON]] = [:]
-        for thread in threads {
-            guard stringValue(thread["id"]) != nil else { continue }
-            let cwd = stringValue(thread["cwd"]) ?? generalPath ?? "通用会话"
-            if groupedThreads[cwd] == nil { workspaceOrder.append(cwd) }
-            groupedThreads[cwd, default: []].append(thread)
+        var seen = Set<String>()
+        let rows = threads.compactMap { thread -> (id: String, title: String, cwd: String)? in
+            guard let id = stringValue(thread["id"]), !id.isEmpty,
+                  seen.insert(id).inserted,
+                  let title = stringValue(thread["preview"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !title.isEmpty else { return nil }
+            return (id, title, canonicalHistoryWorkspace(stringValue(thread["cwd"])))
         }
+        let changed = rows.count != historyRows.count || !zip(rows, historyRows).allSatisfy {
+            $0.id == $1.id && $0.title == $1.title && $0.cwd == $1.cwd
+        }
+        let selectedWorkspace = canonicalHistoryWorkspace(workspaceURL?.path)
+        if !changed && !historyStack.arrangedSubviews.isEmpty {
+            updateHistorySelection(threadID)
+            runningTaskStateChanged()
+            for (path, header) in historyHeaders { header.setActive(path == selectedWorkspace) }
+            return
+        }
+        historyRows = rows
+        let generalPath = canonicalHistoryWorkspace(nil)
+        var workspaceOrder: [String] = []
+        var groups: [String: [(id: String, title: String, cwd: String)]] = [:]
+        for row in rows {
+            if groups[row.cwd] == nil { workspaceOrder.append(row.cwd) }
+            groups[row.cwd, default: []].append(row)
+        }
+        let existingButtons = Dictionary(uniqueKeysWithValues: historyButtons.map { ($0.historyThreadID, $0) })
+        var nextButtons: [HistoryButton] = []
+        var nextHeaders: [String: ProjectHistoryHeader] = [:]
+        var views: [NSView] = []
         for workspacePath in workspaceOrder {
-            guard let projectThreads = groupedThreads[workspacePath] else { continue }
-            let isGeneral = workspacePath == generalPath || workspacePath == "通用会话"
+            guard let projectRows = groups[workspacePath] else { continue }
+            let isGeneral = workspacePath == generalPath
             let rawName = isGeneral ? "通用会话" : URL(fileURLWithPath: workspacePath).lastPathComponent
-            let name = rawName.isEmpty ? workspacePath : rawName
-            let threadIDs = projectThreads.compactMap { stringValue($0["id"]) }
             let group = ProjectHistoryGroup(workspacePath: workspacePath,
-                                            name: name,
-                                            threadIDs: threadIDs,
+                                            name: rawName.isEmpty ? workspacePath : rawName,
+                                            threadIDs: projectRows.map { $0.id },
                                             isGeneral: isGeneral)
-            let active = isGeneral ? workspaceURL == nil : workspaceURL?.standardizedFileURL.path == URL(fileURLWithPath: workspacePath).standardizedFileURL.path
-            let header = ProjectHistoryHeader(group: group, active: active, target: self)
-            historyStack.addArrangedSubview(header)
-            header.widthAnchor.constraint(equalTo: historyStack.widthAnchor).isActive = true
-
-            for thread in projectThreads {
-                guard let id = stringValue(thread["id"]) else { continue }
-                let preview = stringValue(thread["preview"])?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let title = preview?.isEmpty == false ? preview! : "未命名会话"
-                let button = HistoryButton(threadID: id,
-                                           title: title,
-                                           target: self,
-                                           action: #selector(selectHistory(_:)))
-                button.setCurrent(id == threadID)
-                button.setRunning(RunningTaskRegistry.shared.threadIDs.contains(id))
-                historyButtons.append(button)
-                historyStack.addArrangedSubview(button)
-                button.widthAnchor.constraint(equalTo: historyStack.widthAnchor).isActive = true
+            let active = workspacePath == selectedWorkspace
+            let header = historyHeaders[workspacePath] ?? ProjectHistoryHeader(group: group, active: active, target: self)
+            header.update(group: group, active: active)
+            nextHeaders[workspacePath] = header
+            views.append(header)
+            for row in projectRows {
+                let button = existingButtons[row.id] ?? HistoryButton(threadID: row.id, title: row.title,
+                                                                       target: self, action: #selector(selectHistory(_:)))
+                button.updateTitle(row.title)
+                button.setCurrent(row.id == threadID)
+                button.setRunning(RunningTaskRegistry.shared.threadIDs.contains(row.id))
+                nextButtons.append(button)
+                views.append(button)
             }
         }
-        if historyStack.arrangedSubviews.isEmpty {
-            historyStack.addArrangedSubview(RoundedLabel("暂无历史会话", color: .tertiaryLabelColor, size: 11))
+        historyButtons = nextButtons
+        historyHeaders = nextHeaders
+        if views.isEmpty { views = [emptyHistoryLabel] }
+        guard changed || historyStack.arrangedSubviews.isEmpty else { return }
+
+        let scroll = historyStack.enclosingScrollView
+        let origin = scroll?.contentView.bounds.origin ?? .zero
+        // Keep existing rows, constraints and scroll position when another task updates.
+        let retainedViews = Set(views.map { ObjectIdentifier($0) })
+        for view in historyStack.arrangedSubviews where !retainedViews.contains(ObjectIdentifier(view)) {
+            historyStack.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        for (index, view) in views.enumerated() {
+            if historyStack.arrangedSubviews.indices.contains(index), historyStack.arrangedSubviews[index] === view { continue }
+            let isNew = view.superview !== historyStack
+            if !isNew { historyStack.removeArrangedSubview(view) }
+            historyStack.insertArrangedSubview(view, at: index)
+            if isNew { view.widthAnchor.constraint(equalTo: historyStack.widthAnchor).isActive = true }
+        }
+        scroll?.layoutSubtreeIfNeeded()
+        if let scroll {
+            let maxY = max(0, (scroll.documentView?.frame.height ?? 0) - scroll.contentView.bounds.height)
+            scroll.contentView.scroll(to: NSPoint(x: origin.x, y: min(origin.y, maxY)))
+            scroll.reflectScrolledClipView(scroll.contentView)
         }
     }
+
+    fileprivate func showSharedHistory(_ threads: [JSON]) { updateHistory(threads) }
+    fileprivate var historyWorkspacePath: String { canonicalHistoryWorkspace(workspaceURL?.path) }
+    fileprivate var canReuseEmptyConversation: Bool {
+        !isBusy && historyPreview == nil && isShowingWelcome && pendingDirections.isEmpty
+            && composer.string.isEmpty && attachments.isEmpty
+    }
+    fileprivate func clearDeletedConversation(_ id: String) {
+        guard activeThreadID == id, deletingThreadID == nil else { return }
+        resetConversation(clearWorkspace: true)
+    }
+    #if CONNECTION_TESTS
+    fileprivate func testHasHistory(_ id: String) -> Bool { historyButtons.contains { $0.historyThreadID == id } }
+    fileprivate func testHistoryButton(_ id: String) -> HistoryButton? { historyButtons.first { $0.historyThreadID == id } }
+    fileprivate var testHistoryGroupCount: Int { historyHeaders.count }
+    fileprivate func testSubmitHistoryPreview(_ text: String) { appendUserSubmission(text: text, imageURLs: []) }
+    #endif
 
     private func updateHistorySelection(_ selectedThreadID: String?) {
         for button in historyButtons {
@@ -3584,13 +4004,14 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
     }
 
     @objc private func runningTaskStateChanged() {
+        guard !conversationView.isHidden else { return }
         for button in historyButtons {
             button.setRunning(RunningTaskRegistry.shared.threadIDs.contains(button.historyThreadID))
         }
     }
 
     @objc fileprivate func newTaskInProject(_ sender: ProjectHistoryActionButton) {
-        if isBusy || !pendingDirections.isEmpty {
+        if requestNewTaskWindow != nil {
             let workspace = sender.group.isGeneral ? nil : URL(fileURLWithPath: sender.group.workspacePath, isDirectory: true)
             requestNewTaskWindow?(workspace)
             return
@@ -3618,7 +4039,8 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
     @objc private func deleteProjectHistory(_ sender: NSMenuItem) {
         guard let group = sender.representedObject as? ProjectHistoryGroup,
               !group.threadIDs.isEmpty else { return }
-        guard !isBusy else {
+        guard RunningTaskRegistry.shared.threadIDs.isDisjoint(with: group.threadIDs),
+              !(isBusy && threadID.map(group.threadIDs.contains) == true) else {
             appendActivity("当前任务仍在运行", detail: "请等待本轮完成后再删除项目历史", error: true)
             return
         }
@@ -3633,7 +4055,7 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
 
         bulkDeleteQueue = Array(group.threadIDs.dropFirst())
         bulkDeleteProjectName = group.name
-        bulkDeleteIncludesCurrent = threadID.map(group.threadIDs.contains) ?? false
+        bulkDeleteIncludesCurrent = false
         bulkDeleteDeletedCount = 0
         bulkDeleteFailedCount = 0
         deletingThreadID = group.threadIDs[0]
@@ -3643,7 +4065,7 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
 
     @objc private func selectHistory(_ sender: HistoryButton) {
         if sender.historyThreadID == threadID { return }
-        if isBusy || !pendingDirections.isEmpty || RunningTaskRegistry.shared.threadIDs.contains(sender.historyThreadID) {
+        if requestHistoryWindow != nil {
             requestHistoryWindow?(sender.historyThreadID, nil)
             return
         }
@@ -3673,7 +4095,7 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
 
     @objc fileprivate func deleteHistory(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String, !id.isEmpty else { return }
-        guard !isBusy else {
+        guard !RunningTaskRegistry.shared.threadIDs.contains(id), !(isBusy && threadID == id) else {
             appendActivity("当前任务仍在运行", detail: "请等待本轮完成后再删除历史会话", error: true)
             return
         }
@@ -3966,7 +4388,7 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
     }
 
     @objc private func newTask() {
-        if isBusy || !pendingDirections.isEmpty {
+        if requestNewTaskWindow != nil {
             requestNewTaskWindow?(nil)
             return
         }
@@ -3978,7 +4400,12 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
     }
 
     private func resetConversation(clearWorkspace: Bool) {
+        RunningTaskRegistry.shared.setRunning(false, threadID: threadID)
         threadID = nil
+        startupThreadID = nil
+        historyPreview = nil
+        isPaused = false
+        resumeRequested = false
         updateHistorySelection(nil)
         client.stop()
         if clearWorkspace { clearWorkspaceSelection() }
@@ -4041,8 +4468,8 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
         pendingDispatchToken = nil
         guard isBusy, stopButton.isEnabled else { return }
         stopButton.isEnabled = false
-        appendActivity("任务已停止", detail: "正在清理旧连接并恢复当前会话", error: false)
-        appendConversationActivity("任务已停止", detail: "正在恢复连接", error: false)
+        appendActivity("任务已暂停", detail: "点击开始后自动继续当前任务", error: false)
+        appendConversationActivity("任务已暂停", detail: "正在恢复连接", error: false)
         stopActivityMarquee()
         client.interruptTurn()
     }
@@ -4052,13 +4479,11 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
         resumeRequested = false
         isPaused = false
         isBusy = true
-        stopButton.image = NSImage(systemSymbolName: "stop.fill", accessibilityDescription: "暂停当前任务")
-        stopButton.toolTip = "暂停当前任务"
         stopButton.isHidden = false
         stopButton.isEnabled = true
         sendButton.isHidden = true
         permissionPopup.isEnabled = false
-        client.sendTurn([["type": "text", "text": "继续完成刚才尚未完成的任务，接着当前会话状态继续。"]], model: selectedModel)
+        client.continueTurn(model: selectedModel)
     }
 
     private func stopActivityMarquee() {
@@ -4094,6 +4519,13 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
     }
 
     private func appendUserSubmission(text: String, imageURLs: [URL]) {
+        if historyPreview == nil, let threadID {
+            let preview = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            historyPreview = preview.isEmpty ? "查看图片附件" : String(preview.prefix(200))
+            let entry: JSON = ["id": threadID, "cwd": historyWorkspacePath, "preview": historyPreview!]
+            if let historyDidUpdate { historyDidUpdate([entry]) }
+            else { updateHistory([entry] + historyRows.map { ["id": $0.id, "preview": $0.title, "cwd": $0.cwd] }) }
+        }
         if !text.isEmpty {
             appendMessage(role: "你", text: text)
         } else if isShowingWelcome {
@@ -4280,6 +4712,12 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
             messagesStack.insertArrangedSubview(row, at: index)
             row.widthAnchor.constraint(equalTo: messagesStack.widthAnchor).isActive = true
         case .userImage(let url):
+            guard NSImage(contentsOf: url) != nil else {
+                let row = ActivityRow(title: "图片文件已失效", detail: url.path, error: false)
+                messagesStack.insertArrangedSubview(row, at: index)
+                row.widthAnchor.constraint(equalTo: messagesStack.widthAnchor).isActive = true
+                return
+            }
             let row = NSStackView()
             row.orientation = .vertical
             row.alignment = .centerX
@@ -4292,7 +4730,7 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
     }
 
     private func makeGeneratedImageView(_ url: URL) -> GeneratedImageView {
-        let image = GeneratedImageView(fileURL: url)
+        let image = GeneratedImageView(fileURL: archivedImageURL(url))
         image.onViewImage = { [weak self] url in
             guard let self else { return }
             self.imagePreviewController.present(url, from: self.window)
@@ -4301,7 +4739,7 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
     }
 
     private func makeImageActivityRow(_ url: URL) -> ActivityRow {
-        let row = ActivityRow(title: "已查看图片", detail: nil, error: false, imageURL: url)
+        let row = ActivityRow(title: "已查看图片", detail: nil, error: false, imageURL: archivedImageURL(url))
         row.onViewImage = { [weak self] url in
             guard let self else { return }
             self.imagePreviewController.present(url, from: self.window)
@@ -4492,6 +4930,7 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
     func appServerDidStart() { }
 
     func appServerDidStop(_ reason: String) {
+        closeUserQuestions()
         pendingDispatchToken = nil
         statusLabel.stringValue = "● 已停止"
         statusLabel.textColor = .systemOrange
@@ -4508,6 +4947,7 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
 
     func appServerDidCreateThread(_ threadID: String) {
         self.threadID = threadID
+        historyDidUpdate?([])
         statusLabel.stringValue = "● 已连接"
         statusLabel.textColor = .systemGreen
         let detail = workspaceURL.map { "工作区：\($0.path)" } ?? "通用会话：未选择项目"
@@ -4515,11 +4955,15 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
     }
 
     func appServerDidUpdateHistory(_ threads: [JSON]) {
-        updateHistory(threads)
+        if let historyDidUpdate { historyDidUpdate(threads) }
+        else { updateHistory(threads) }
     }
 
     func appServerDidResumeThread(_ threadID: String, thread: JSON) {
         self.threadID = threadID
+        historyPreview = stringValue(thread["preview"])?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if historyPreview?.isEmpty == true { historyPreview = nil }
+        historyDidUpdate?([thread])
         updateHistorySelection(threadID)
         let cwd = stringValue(thread["cwd"])
         if let cwd, cwd != (try? generalWorkspaceURL().path) {
@@ -4541,7 +4985,9 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
 
     func appServerDidDeleteThread(_ threadID: String, error: String?) {
         let wasCurrent = self.threadID == threadID
+        if error == nil { historyDidDelete?(threadID) }
         if let projectName = bulkDeleteProjectName {
+            if error == nil && wasCurrent { bulkDeleteIncludesCurrent = true }
             if error == nil { bulkDeleteDeletedCount += 1 }
             else { bulkDeleteFailedCount += 1 }
 
@@ -4582,6 +5028,7 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
     }
 
     func appServerDidBeginTurn() {
+        historyDidUpdate?([])
         isBusy = true
         isPaused = false
         stopButton.image = NSImage(systemSymbolName: "stop.fill", accessibilityDescription: "暂停当前任务")
@@ -4607,6 +5054,7 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
     }
 
     func appServerDidCompleteTurn(_ status: String) {
+        closeUserQuestions()
         let wasBusy = isBusy
         if status.lowercased() != "completed" { pendingDispatchToken = nil }
         isBusy = false
@@ -4638,6 +5086,7 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
         refreshPendingDirections()
         appendActivity("本轮完成", detail: status, error: status == "failed")
         RunningTaskRegistry.shared.setRunning(false, threadID: threadID)
+        historyDidUpdate?([])
         if wasBusy && normalizedStatus == "completed" { schedulePendingDirection() }
     }
 
@@ -4649,6 +5098,49 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
     }
 
     #if CONNECTION_TESTS
+    func testUserQuestionsUI() {
+        UserQuestionCard.testInteractions()
+        let params: JSON = ["questions": [["id": "style", "question": "你更喜欢我接下来用哪种方式沟通？", "options": [["label": "简短直接"], ["label": "多解释一点"]]]]]
+        appServerDidReceiveServerRequest(id: 701, method: "local/userQuestions", params: params)
+        precondition(questionCards.count == 1)
+        precondition(messagesStack.arrangedSubviews.last is UserQuestionCard)
+        conversationView.layoutSubtreeIfNeeded()
+        guard let card = questionCards["701"] else { preconditionFailure("missing question card") }
+        precondition(card.frame.width > 300 && card.frame.height > 150)
+        if let path = ProcessInfo.processInfo.environment["ZHUSHUI_QUESTION_SNAPSHOT"],
+           let bitmap = card.bitmapImageRepForCachingDisplay(in: card.bounds) {
+            card.cacheDisplay(in: card.bounds, to: bitmap)
+            try! bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: path))
+        }
+        appServerDidReceiveServerRequest(id: 701, method: "local/userQuestionsResolved", params: [:])
+        precondition(questionCards.isEmpty)
+        appServerDidReceiveServerRequest(id: 702, method: "local/userQuestions", params: params)
+        appServerDidCompleteTurn("interrupted")
+        precondition(questionCards.isEmpty)
+    }
+
+    func testPauseResumeUI() {
+        client.testSetReady(false)
+        appServerDidBeginTurn()
+        queuePendingDirection(items: [["type": "text", "text": "排队要求"]], displayText: "排队要求", imageURLs: [])
+        appServerDidCompleteTurn("interrupted")
+        stopTurn()
+        precondition(isPaused && resumeRequested && client.testRequests.isEmpty)
+        client.testSetReady(true)
+        resumePausedTurn()
+        resumePausedTurn()
+        let starts = client.testRequests.filter { $0.method == "turn/start" }
+        precondition(starts.count == 1)
+        precondition((starts[0].params["input"] as? [JSON])?.isEmpty == true)
+        precondition(isBusy && !isPaused && !resumeRequested && pendingDirections.count == 1)
+        precondition(!stopButton.isHidden && sendButton.isHidden && !permissionPopup.isEnabled)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        client.stop()
+        client.testSetReady(false)
+        appServerDidCompleteTurn("failed")
+        clearPendingDirection()
+    }
+
     func testPendingQueueUI() {
         appServerDidBeginTurn()
         for index in 0..<8 {
@@ -4686,7 +5178,7 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
     func testImagePreviewUI(fileURL: URL) {
         appServerDidReceiveActivity("查看图片", detail: fileURL.path, isError: false)
         let liveRow = messagesStack.arrangedSubviews.last as! ActivityRow
-        precondition(liveRow.imageURL == fileURL.standardizedFileURL)
+        precondition(liveRow.imageURL == archivedImageURL(fileURL.standardizedFileURL))
         precondition((activitiesStack.arrangedSubviews.first as? ActivityRow)?.imageURL == liveRow.imageURL)
         liveRow.testClickImage()
         precondition(imagePreviewController.hasImage)
@@ -4708,7 +5200,7 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
                              ]]]]
         renderHistory(historyEntries(from: history))
         let rows = messagesStack.arrangedSubviews.compactMap { $0 as? ActivityRow }
-        precondition(rows.count == 2 && rows.allSatisfy { $0.imageURL == fileURL.standardizedFileURL })
+        precondition(rows.count == 2 && rows.allSatisfy { $0.imageURL == archivedImageURL(fileURL.standardizedFileURL) })
         rows[0].testClickImage()
         precondition(imagePreviewController.hasImage)
         imagePreviewController.dismiss()
@@ -4724,7 +5216,7 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
                                       ]]]]]
         renderHistory(historyEntries(from: generatedHistory))
         let generatedRows = messagesStack.arrangedSubviews.compactMap { $0 as? ActivityRow }
-        precondition(generatedRows.count == 1 && generatedRows[0].imageURL == fileURL.standardizedFileURL)
+        precondition(generatedRows.count == 1 && generatedRows[0].imageURL == archivedImageURL(fileURL.standardizedFileURL))
 
         let imageOnlyHistory: JSON = ["cwd": fileURL.deletingLastPathComponent().path,
                                       "turns": [["items": [[
@@ -4737,6 +5229,15 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
         renderHistory(historyEntries(from: imageOnlyHistory))
         precondition(messagesStack.arrangedSubviews.count == 1)
         precondition(messagesStack.arrangedSubviews.first is NSStackView)
+
+        let transient = fileURL.deletingLastPathComponent().appendingPathComponent("temporary-" + UUID().uuidString + ".png")
+        try! FileManager.default.copyItem(at: fileURL, to: transient)
+        let saved = archivedImageURL(transient)
+        precondition(saved != transient && NSImage(contentsOf: saved) != nil)
+        try! FileManager.default.removeItem(at: transient)
+        precondition(localImageURL(path: transient.path, workspace: nil) == saved)
+        precondition(NSImage(contentsOf: saved) != nil)
+        try? FileManager.default.removeItem(at: saved)
 
         let missing = fileURL.deletingLastPathComponent().appendingPathComponent("不存在.png")
         appServerDidReceiveActivity("imageView", detail: missing.path, isError: false)
@@ -4784,6 +5285,18 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
         precondition(bubbles[2].testRetryEnabled)
     }
 
+    func testRetryFailureRestoresUI() {
+        guard let bubble = latestUserBubble else { preconditionFailure("missing latest user message") }
+        client.testSetReady(true)
+        retryLatestMessage("编辑后的问题", bubble: bubble)
+        precondition(isBusy && sendButton.isHidden && stopButton.isHidden)
+        client.testFireThreadMutationWatchdog()
+        precondition(!isBusy && !sendButton.isHidden && stopButton.isHidden)
+        precondition(statusLabel.stringValue == "● 重新提交失败")
+        precondition(bubble.testRetryEnabled)
+        precondition(!bubble.testIsRetryPending)
+    }
+
     func testSidebarSelectionAndActivitySizing() {
         threadID = "thread-b"
         let multilineTitle = "这是一个办公建筑，我上传了图纸\r\n说明：我电脑上有 CAD 查看器\u{2028}请按尺寸建模 " + String(repeating: "很长的会话标题", count: 12)
@@ -4811,11 +5324,22 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
 
     func testComposerScrolling(imageURL: URL, documentURL: URL) {
         guard let window, let content = window.contentView else { preconditionFailure("Missing window") }
+        window.makeKeyAndOrderFront(nil)
+        window.displayIfNeeded()
         let originalFrame = window.frame
         let longText = (1...40).map { "第 \($0) 行：请根据建筑参考图建模，保留楼层、门窗和关键尺寸。" }.joined(separator: "\n")
         for width: CGFloat in [1025, 1380] {
             window.setContentSize(NSSize(width: width, height: 700))
+            content.frame = NSRect(origin: .zero, size: window.contentLayoutRect.size)
+            content.layoutSubtreeIfNeeded()
+            if let root = content.subviews.first as? NSSplitView {
+                root.setPosition(250, ofDividerAt: 0)
+                root.setPosition(max(760, root.bounds.width - 320), ofDividerAt: 1)
+                root.layoutSubtreeIfNeeded()
+                content.layoutSubtreeIfNeeded()
+            }
             for files in [[], [documentURL], [imageURL]] {
+                content.frame = NSRect(origin: .zero, size: window.contentLayoutRect.size)
                 attachments = files
                 updateAttachmentLabel()
                 content.layoutSubtreeIfNeeded()
@@ -4840,8 +5364,9 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
                 for control in [addButton, permissionPopup, modelPopup, sendButton, stopButton] {
                     precondition(!inputRect.intersects(control.convert(control.bounds, to: content)))
                 }
-                precondition(!permissionPopup.convert(permissionPopup.bounds, to: content)
-                    .intersects(modelPopup.convert(modelPopup.bounds, to: content)))
+                let permissionRect = permissionPopup.convert(permissionPopup.bounds, to: content)
+                let modelRect = modelPopup.convert(modelPopup.bounds, to: content)
+                precondition(!permissionRect.intersects(modelRect))
                 if !attachmentCardsScroll.isHidden {
                     precondition(!inputRect.intersects(attachmentCardsScroll.convert(attachmentCardsScroll.bounds, to: content)))
                 }
@@ -4974,6 +5499,11 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
         appendGeneratedImage(url)
     }
 
+    private func closeUserQuestions() {
+        questionCards.values.forEach { $0.finish("问题已结束") }
+        questionCards.removeAll()
+    }
+
     func appServerDidReceiveServerRequest(id: Any, method: String, params: JSON) {
         switch method {
         case "item/commandExecution/requestApproval", "item/fileChange/requestApproval", "execCommandApproval", "applyPatchApproval":
@@ -5011,18 +5541,25 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
             client.respondToPermissions(id,
                                         requested: params["permissions"] as? JSON,
                                         approved: response == .alertFirstButtonReturn)
-        case "item/tool/requestUserInput":
-            let alert = NSAlert()
-            alert.messageText = "Agent 需要你的回答"
-            let questions = params["questions"] as? [JSON]
-            alert.informativeText = questions?.compactMap { stringValue($0["question"]) ?? stringValue($0["header"]) }.joined(separator: "\n") ?? "请补充信息以继续任务"
-            let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 330, height: 24))
-            alert.accessoryView = field
-            alert.addButton(withTitle: "提交")
-            alert.addButton(withTitle: "取消")
-            let questionID = questions?.first.flatMap { stringValue($0["id"]) } ?? "0"
-            if alert.runModal() == .alertFirstButtonReturn { client.respondToUserInput(id, questionID: questionID, answer: field.stringValue) }
-            else { client.respondToUserInput(id, questionID: questionID, answer: "") }
+        case "local/userQuestions":
+            guard let questions = validUserQuestions(params) else { return }
+            let key = stringValue(id) ?? ""
+            guard questionCards[key] == nil else { return }
+            let card = UserQuestionCard(questions: questions)
+            questionCards[key] = card
+            messagesStack.addArrangedSubview(card)
+            card.widthAnchor.constraint(equalTo: messagesStack.widthAnchor).isActive = true
+            statusLabel.stringValue = "● 等待你的回答"
+            card.onSubmit = { [weak self] answers, summary in
+                guard let self, self.questionCards.removeValue(forKey: key) != nil else { return }
+                self.client.respondToUserInput(id, answers: answers)
+                self.appendActivity("你的回答", detail: summary, error: false)
+                self.statusLabel.stringValue = "● 执行中"
+            }
+            scrollChatToBottom(force: true)
+        case "local/userQuestionsResolved":
+            questionCards.removeValue(forKey: stringValue(id) ?? "")?.finish("问题已结束")
+            if isBusy && questionCards.isEmpty { statusLabel.stringValue = "● 执行中" }
         default:
             client.respond(to: id, method: method, approved: false)
         }
@@ -5033,7 +5570,17 @@ final class MainWindowController: NSWindowController, AppServerClientDelegate, N
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var windowController: MainWindowController?
+    private var hostWindow: NSWindow?
     private var taskWindows: [MainWindowController] = []
+    // Parallel tasks keep their own app-server clients, but share one visible
+    // workspace window. This matches the Codex session-switching model and
+    // prevents a new task from covering the user's desktop with windows.
+    private weak var activeWindowController: MainWindowController?
+    private var conversationHost: NSView?
+    private var historyThreads: [String: JSON] = [:]
+    private var historyOrder: [String] = []
+    private var deletedHistoryIDs = Set<String>()
+    private var historyRefreshScheduled = false
     private var hasInitialWindowFrame = false
 
     private func setupMainMenu() {
@@ -5068,7 +5615,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func showMainWindow() {
-        guard let window = windowController?.window else { return }
+        guard let controller = activeWindowController ?? windowController,
+              let window = controller.window else { return }
         if !hasInitialWindowFrame {
             let screen = window.screen ?? NSScreen.main
             if let visibleFrame = screen?.visibleFrame {
@@ -5087,9 +5635,100 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.deminiaturize(nil)
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
+        activeWindowController = controller
+    }
+
+    private func present(_ controller: MainWindowController) {
+        guard let host = hostWindow, let container = conversationHost else { return }
+        if activeWindowController !== controller {
+            host.makeFirstResponder(nil)
+            let next = controller.conversationView!
+            if next.superview !== container {
+                next.removeFromSuperview()
+                next.translatesAutoresizingMaskIntoConstraints = false
+                next.isHidden = true
+                container.addSubview(next)
+                NSLayoutConstraint.activate([
+                    next.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                    next.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                    next.topAnchor.constraint(equalTo: container.topAnchor),
+                    next.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+                ])
+                container.layoutSubtreeIfNeeded()
+            }
+            activeWindowController?.conversationView.isHidden = true
+            next.isHidden = false
+        }
+        activeWindowController = controller
+        controller.showSharedHistory(sharedHistory())
+        host.deminiaturize(nil)
+        host.makeKeyAndOrderFront(nil)
+    }
+
+    private func sharedHistory() -> [JSON] {
+        historyOrder.compactMap { id in
+            guard !deletedHistoryIDs.contains(id), let thread = historyThreads[id],
+                  let preview = stringValue(thread["preview"]),
+                  !preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return thread
+        }
+    }
+
+    private func mergeHistory(_ incoming: [JSON]) {
+        var newIDs: [String] = []
+        for thread in incoming {
+            guard let id = stringValue(thread["id"]), !id.isEmpty, !deletedHistoryIDs.contains(id) else { continue }
+            if historyThreads[id] == nil { newIDs.append(id) }
+            var merged = historyThreads[id] ?? [:]
+            merged["id"] = id
+            if let preview = stringValue(thread["preview"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !preview.isEmpty {
+                merged["preview"] = preview
+            }
+            if let cwd = stringValue(thread["cwd"]) { merged["cwd"] = canonicalHistoryWorkspace(cwd) }
+            else if merged["cwd"] == nil { merged["cwd"] = canonicalHistoryWorkspace(nil) }
+            historyThreads[id] = merged
+        }
+        historyOrder.insert(contentsOf: newIDs, at: 0)
+        guard !historyRefreshScheduled else { return }
+        historyRefreshScheduled = true
+        RunLoop.main.perform(inModes: [.common]) { [weak self] in
+            guard let self else { return }
+            self.historyRefreshScheduled = false
+            self.activeWindowController?.showSharedHistory(self.sharedHistory())
+        }
+    }
+
+    private func forgetHistory(_ id: String) {
+        deletedHistoryIDs.insert(id)
+        historyThreads.removeValue(forKey: id)
+        historyOrder.removeAll { $0 == id }
+        for controller in [windowController].compactMap({ $0 }) + taskWindows {
+            controller.clearDeletedConversation(id)
+        }
+        mergeHistory([])
+    }
+
+    private func installConversationHost(_ controller: MainWindowController) {
+        guard let host = hostWindow, let content = controller.conversationView else { return }
+        let container = NSView(frame: content.bounds)
+        container.wantsLayer = true
+        container.layer?.backgroundColor = NSColor(calibratedWhite: 0.055, alpha: 1).cgColor
+        host.contentView = container
+        content.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(content)
+        NSLayoutConstraint.activate([
+            content.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            content.topAnchor.constraint(equalTo: container.topAnchor),
+            content.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+        ])
+        conversationHost = container
     }
 
     private func configure(_ controller: MainWindowController) {
+        controller.historyDidUpdate = { [weak self] threads in self?.mergeHistory(threads) }
+        controller.historyDidDelete = { [weak self] id in self?.forgetHistory(id) }
         controller.requestNewTaskWindow = { [weak self] workspace in
             self?.openTaskWindow(workspace: workspace, threadID: nil)
         }
@@ -5103,8 +5742,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let windowController { allWindows.insert(windowController, at: 0) }
         if let threadID,
            let existing = allWindows.first(where: { $0.activeThreadID == threadID }) {
-            existing.window?.deminiaturize(nil)
-            existing.window?.makeKeyAndOrderFront(nil)
+            present(existing)
+            return
+        }
+        if threadID == nil,
+           let empty = allWindows.first(where: {
+               $0.canReuseEmptyConversation && $0.historyWorkspacePath == canonicalHistoryWorkspace(workspace?.path)
+           }) {
+            present(empty)
             return
         }
         guard RunningTaskRegistry.shared.threadIDs.count < 3 else {
@@ -5115,11 +5760,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             alert.runModal()
             return
         }
-        let controller = MainWindowController(workspaceURL: workspace, resumeThreadID: threadID)
+        guard let hostWindow else { return }
+        let controller = MainWindowController(hostWindow: hostWindow, workspaceURL: workspace, resumeThreadID: threadID)
         configure(controller)
         taskWindows.append(controller)
-        if let frame = windowController?.window?.frame { controller.window?.setFrame(frame, display: false) }
-        controller.window?.makeKeyAndOrderFront(nil)
+        mergeHistory([])
+        present(controller)
         controller.beginStartup()
     }
 
@@ -5131,8 +5777,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.windowController = MainWindowController()
-            if let controller = self.windowController { self.configure(controller) }
+            let host = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1380, height: 860),
+                                styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                                backing: .buffered, defer: false)
+            host.title = "筑水帮手"
+            host.minSize = NSSize(width: 1025, height: 650)
+            host.collectionBehavior = [.canJoinAllSpaces]
+            host.isReleasedWhenClosed = false
+            self.hostWindow = host
+            self.windowController = MainWindowController(hostWindow: host)
+            if let controller = self.windowController {
+                self.configure(controller)
+                self.installConversationHost(controller)
+                self.activeWindowController = controller
+            }
             self.showMainWindow()
             self.windowController?.beginStartup()
         }
@@ -5148,6 +5806,92 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    #if CONNECTION_TESTS
+    func testParallelHistoryAndSwitching() {
+        let host = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1380, height: 860),
+                            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                            backing: .buffered, defer: false)
+        hostWindow = host
+        let first = MainWindowController(hostWindow: host)
+        windowController = first
+        configure(first)
+        installConversationHost(first)
+        activeWindowController = first
+        first.appServerDidCreateThread("parallel-first")
+        let second = MainWindowController(hostWindow: host)
+        configure(second)
+        taskWindows.append(second)
+        second.appServerDidCreateThread("parallel-second")
+        present(first)
+        precondition(!first.testHasHistory("parallel-first") && !first.testHasHistory("parallel-second"))
+        let taskCount = taskWindows.count
+        openTaskWindow(workspace: nil, threadID: nil)
+        precondition(taskWindows.count == taskCount)
+        mergeHistory([["id": "parallel-first", "preview": "第一项"],
+                      ["id": "parallel-second", "preview": "第二项"]])
+        for _ in 0..<4 {
+            present(second)
+            precondition(first.conversationView.isHidden && !second.conversationView.isHidden)
+            precondition(second.testHasHistory("parallel-first"))
+            present(first)
+            precondition(!first.conversationView.isHidden && second.conversationView.isHidden)
+            precondition(first.testHasHistory("parallel-second"))
+            precondition(windowController?.window?.contentView === conversationHost)
+        }
+        // A stale server response must not hide the other active conversation.
+        mergeHistory([["id": "parallel-first", "preview": "第一项"]])
+        present(first)
+        present(second)
+        precondition(first.testHasHistory("parallel-second") && second.testHasHistory("parallel-first"))
+
+        let firstButton = second.testHistoryButton("parallel-first")!
+        let secondButton = second.testHistoryButton("parallel-second")!
+        // Changes stay in the shared store until the visible sidebar refreshes.
+        second.testSubmitHistoryPreview("立即显示用户的问题")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        precondition(second.testHistoryButton("parallel-second") === secondButton)
+        precondition(secondButton.title.contains("立即显示用户的问题"))
+        precondition(first.testHistoryButton("parallel-second")?.title.contains("第二项") == true)
+        // An older blank preview cannot erase a locally submitted title.
+        mergeHistory([["id": "parallel-second", "preview": "   ", "cwd": "通用会话"],
+                      ["id": "third", "preview": "第三项", "cwd": canonicalHistoryWorkspace(nil)]])
+        present(second)
+        precondition(second.testHistoryGroupCount == 1)
+        precondition(second.testHistoryButton("parallel-first") === firstButton)
+        precondition(second.testHistoryButton("parallel-second") === secondButton)
+        precondition(secondButton.title.contains("立即显示用户的问题"))
+
+        // Deleting a loaded background task clears its controller and ignores late snapshots.
+        forgetHistory("parallel-first")
+        mergeHistory([["id": "parallel-first", "preview": "过期列表"],
+                      ["id": "parallel-second", "preview": "立即显示用户的问题"]])
+        present(first)
+        precondition(first.activeThreadID == nil)
+        precondition(!first.testHasHistory("parallel-first"))
+        present(second)
+        precondition(!second.testHasHistory("parallel-first"))
+        precondition(second.testHasHistory("parallel-second"))
+        forgetHistory("parallel-second")
+        present(second)
+        precondition(second.activeThreadID == nil && !second.testHasHistory("parallel-second"))
+
+        let loaded = MainWindowController(hostWindow: host, workspaceURL: URL(fileURLWithPath: "/tmp/history-project"),
+                                          resumeThreadID: "loaded-history")
+        configure(loaded)
+        taskWindows.append(loaded)
+        mergeHistory([["id": "loaded-history", "preview": "已加载任务", "cwd": "/tmp/history-project"],
+                      ["id": "empty-server-thread", "preview": " "]])
+        // A failed deletion leaves history intact. Success clears even a pending resume ID.
+        second.appServerDidDeleteThread("loaded-history", error: "模拟删除失败")
+        present(second)
+        precondition(second.testHasHistory("loaded-history") && !second.testHasHistory("empty-server-thread"))
+        second.appServerDidDeleteThread("loaded-history", error: nil)
+        present(loaded)
+        precondition(loaded.activeThreadID == nil && !loaded.testHasHistory("loaded-history"))
+        precondition(loaded.historyWorkspacePath == canonicalHistoryWorkspace(nil))
+    }
+    #endif
 }
 
 #if CONNECTION_TESTS

@@ -6,6 +6,7 @@ private final class Recorder: AppServerClientDelegate {
     var connections: [String] = []
     var events: [String] = []
     var text = ""
+    var requests: [(String, JSON)] = []
     func appServerDidStart() {}
     func appServerDidStop(_ reason: String) {}
     func appServerDidCreateThread(_ threadID: String) {}
@@ -20,7 +21,7 @@ private final class Recorder: AppServerClientDelegate {
     func appServerDidReceiveActivity(_ title: String, detail: String?, isError: Bool) { events.append(title) }
     func appServerDidUpdateCommand(itemID: String, command: String, output: String, completed: Bool) {}
     func appServerDidGenerateImage(_ url: URL) {}
-    func appServerDidReceiveServerRequest(id: Any, method: String, params: JSON) {}
+    func appServerDidReceiveServerRequest(id: Any, method: String, params: JSON) { requests.append((method, params)) }
 }
 
 private func drain() { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
@@ -88,6 +89,35 @@ func runConnectionTests() {
         c.testStartRejected()
         drain()
         precondition(r.completions == ["failed"] && !c.testState.busy)
+    }
+    check("first-turn retry receives thread/rollback completion") { c, _ in
+        var succeeded = false
+        c.testRollbackLastTurn { result in
+            if case .success = result { succeeded = true }
+        }
+        precondition(c.testHasThreadMutationWatchdog)
+        c.testCompleteRollback()
+        precondition(succeeded && !c.testHasThreadMutationWatchdog)
+    }
+    check("unresponsive retry rollback releases its pending UI operation") { c, _ in
+        var failed = false
+        c.testRollbackLastTurn { result in
+            if case .failure = result { failed = true }
+        }
+        c.testFireThreadMutationWatchdog()
+        precondition(failed && !c.testHasThreadMutationWatchdog)
+        c.testCompleteRollback()
+        precondition(failed)
+    }
+    check("retry revert completion also releases its pending UI operation") { c, _ in
+        var succeeded = false
+        c.testSetLastCompletedTurn("turn-a")
+        c.testRollbackLastTurn { result in
+            if case .success = result { succeeded = true }
+        }
+        precondition(c.testHasThreadMutationWatchdog)
+        c.testCompleteRevert()
+        precondition(succeeded && !c.testHasThreadMutationWatchdog)
     }
     check("partial UTF-8 pipe reads preserve messages and terminal error") { c, r in
         c.testBegin()
@@ -195,9 +225,50 @@ func runConnectionTests() {
         drain()
         precondition(r.events.contains("查看图片"))
     }
+    check("native multi-question replies, resolved cleanup and late submit protection") { c, r in
+        c.testBegin()
+        let questions: [JSON] = [["id": "style", "question": "沟通方式？"], ["id": "scope", "question": "范围？"]]
+        c.testReceive(["id": 701, "method": "item/tool/requestUserInput", "params": ["threadId": "thread-a", "turnId": "turn-a", "questions": questions]])
+        drain()
+        precondition(r.requests.last?.0 == "local/userQuestions" && !c.testState.hasWatchdog)
+        c.respondToUserInput(701, answers: ["style": ["answers": ["简短直接"]], "scope": ["answers": ["当前项目"]]])
+        precondition((c.testResponses.last?["result"] as? JSON)?["answers"] is JSON)
+        let count = c.testResponses.count
+        c.respondToUserInput(701, answers: [:])
+        precondition(c.testResponses.count == count)
+        c.testReceive(["id": 702, "method": "item/tool/requestUserInput", "params": ["questions": questions]])
+        c.testNotify("serverRequest/resolved", ["requestId": 702])
+        c.respondToUserInput(702, answers: [:])
+        precondition(c.testResponses.count == count)
+    }
+    check("dynamic questions return tool output and reject invalid or stale requests") { c, r in
+        c.testBegin()
+        let args: JSON = ["questions": [["id": "style", "question": "沟通方式？"]]]
+        c.testReceive(["id": 703, "method": "item/tool/call", "params": ["tool": "ask_user", "arguments": String(data: try! JSONSerialization.data(withJSONObject: args), encoding: .utf8)!]])
+        drain()
+        precondition(r.requests.last?.0 == "local/userQuestions")
+        c.respondToUserInput(703, answers: ["style": ["answers": [] as [String]]])
+        precondition((c.testResponses.last?["result"] as? JSON)?["success"] as? Bool == true)
+        c.testReceive(["id": 704, "method": "item/tool/call", "params": ["tool": "ask_user", "arguments": ["questions": []]]])
+        precondition((c.testResponses.last?["result"] as? JSON)?["success"] as? Bool == false)
+        c.testReceive(["id": 705, "method": "item/tool/requestUserInput", "params": args])
+        c.testNotify("turn/completed", ["turn": ["id": "turn-a", "status": "interrupted"]])
+        let count = c.testResponses.count
+        c.respondToUserInput(705, answers: [:])
+        precondition(c.testResponses.count == count)
+    }
     _ = NSApplication.shared
     NSApp.appearance = NSAppearance(named: .darkAqua)
+    let questionWindow = MainWindowController()
+    questionWindow.testUserQuestionsUI()
+    print("PASS nonmodal question cards, multi-question options, freeform, skip and lifecycle cleanup")
     let window = MainWindowController()
+    let parallelApp = AppDelegate()
+    parallelApp.testParallelHistoryAndSwitching()
+    print("PASS shared history hides empty tasks, reuses rows, coalesces visible refreshes and rejects deleted snapshots")
+    window.testPauseResumeUI()
+    drain()
+    print("PASS pause/start resumes automatically once without user input and preserves queued work")
     window.testPendingQueueUI()
     print("PASS queued messages preserve order, scroll, delete independently and pause on interruption")
     window.testConnectionUI()
@@ -206,6 +277,9 @@ func runConnectionTests() {
     window.testRetryMessageUI()
     drain()
     print("PASS only the latest user message can be edited and retried")
+    window.testRetryFailureRestoresUI()
+    drain()
+    print("PASS failed retry restores the composer and latest message controls")
     window.testSidebarSelectionAndActivitySizing()
     drain()
     print("PASS selected history highlight, stable activity height and compact welcome")
@@ -260,5 +334,5 @@ func runConnectionTests() {
     window.testComposerScrolling(imageURL: previewFile, documentURL: note)
     drain()
     print("PASS multiline sidebar titles and long composer scrolling at narrow/wide sizes with attachments")
-    print("\(passed + 8) connection, attachment, settings and UI tests passed")
+    print("\(passed + 10) connection, attachment, settings and UI tests passed")
 }

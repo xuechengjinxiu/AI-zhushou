@@ -11,6 +11,27 @@ import codex_glm_windows as app
 from ui_checks import run_ui_checks
 
 
+class ImageHistoryTests(unittest.TestCase):
+    def test_archive_survives_deleted_source(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"APPDATA": folder}):
+            source = Path(folder) / "screenshot.png"
+            source.write_bytes(b"image-content")
+            saved = app.archived_image_path(source)
+            self.assertNotEqual(saved, source)
+            source.unlink()
+            self.assertEqual(app.local_image_path(str(source), Path(folder)), saved)
+            self.assertEqual(saved.read_bytes(), b"image-content")
+
+    def test_missing_image_displays_message_without_empty_widget(self):
+        window = object.__new__(app.CodexGLMWindow)
+        window.append_chat = Mock()
+        window.chat = Mock()
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"APPDATA": folder}):
+            window.image_ready(Path(folder) / "missing.png")
+        self.assertIn("图片文件已失效", window.append_chat.call_args.args[1])
+        window.chat.window_create.assert_not_called()
+
+
 class AgentProgressTests(unittest.TestCase):
     def setUp(self):
         self.ui = SimpleNamespace(root=Mock(), busy=True, inline_event=Mock(),
@@ -73,7 +94,7 @@ class PendingQueueTests(unittest.TestCase):
         self.window.paused = False
         self.window.resume_requested = False
         self.window.client = SimpleNamespace(thread_id="thread-a", can_send_turn=True,
-            can_steer_turn=True, send_turn=Mock(), steer_turn=Mock())
+            can_steer_turn=True, send_turn=Mock(), steer_turn=Mock(), clear_user_questions=Mock())
         self.window.root = Mock()
         self.window.turn_started = Mock()
         self.callbacks = []
@@ -116,6 +137,33 @@ class PendingQueueTests(unittest.TestCase):
         self.window.turn_completed("completed")
         self.flush()
         self.assertEqual(self.window.client.send_turn.call_count, 2)
+
+    def test_start_after_pause_automatically_continues_without_user_prompt(self):
+        self.queue("queued")
+        self.window.turn_completed("interrupted")
+        self.window.stop_turn()
+        self.window._resume_paused_turn()
+        self.window.client.send_turn.assert_called_once_with([])
+        self.assertTrue(self.window.busy)
+        self.assertFalse(self.window.paused)
+        self.assertFalse(self.window.resume_requested)
+        self.assertEqual(len(self.window.pending_direction_queue), 1)
+        self.window.append_chat.assert_not_called()
+        self.window.send_button.grid_remove.assert_called_once()
+        self.window.permission_combo.configure.assert_called_with(state="disabled")
+
+    def test_start_before_reconnection_waits_and_resumes_once(self):
+        self.window.turn_completed("interrupted")
+        self.window.client.can_send_turn = False
+        self.window.stop_turn()
+        self.window.stop_turn()
+        self.window.client.send_turn.assert_not_called()
+        self.assertTrue(self.window.paused and self.window.resume_requested)
+        self.window.client.can_send_turn = True
+        self.window._resume_paused_turn()
+        self.window._resume_paused_turn()
+        self.window.client.send_turn.assert_called_once_with([])
+        self.assertTrue(self.window.busy)
 
     def test_stop_failure_disconnect_and_changed_thread_keep_queue(self):
         self.queue("first")
@@ -170,6 +218,8 @@ class DesktopLayoutTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {"APPDATA": temporary}):
             root = app.tk.Tk()
             original_running = set(app.CodexGLMWindow.running_thread_ids)
+            original_history = dict(app.CodexGLMWindow.shared_history)
+            original_order = list(app.CodexGLMWindow.shared_history_order)
             windows = []
             try:
                 first = app.CodexGLMWindow(root)
@@ -182,6 +232,23 @@ class DesktopLayoutTests(unittest.TestCase):
                 windows.append(second)
                 second.client.thread_id = "running-second"
                 app.CodexGLMWindow.running_thread_ids.add("running-second")
+                second.update_history([
+                    {"id": "running-first", "preview": "任务一"},
+                    {"id": "running-second", "preview": "任务二"},
+                ])
+                # Another client can return an older history snapshot.
+                first.update_history([{"id": "running-first", "preview": "任务一"}])
+                self.assertIn("running-second", first.history_row_ids)
+                self.assertIn("running-first", second.history_row_ids)
+                with patch.object(first.history_list, "delete", wraps=first.history_list.delete) as delete_rows:
+                    first.fit_history_titles()
+                    delete_rows.assert_not_called()
+                    app.CodexGLMWindow.running_spinner_index = (
+                        app.CodexGLMWindow.running_spinner_index + 1
+                    ) % len(app.CodexGLMWindow.running_spinner_frames)
+                    first.refresh_running_titles()
+                    first.fit_history_titles()
+                    self.assertLessEqual(delete_rows.call_count, 2)
                 self.assertIsNot(first.client, second.client)
 
                 for timer in root.tk.call("after", "info"):
@@ -195,9 +262,7 @@ class DesktopLayoutTests(unittest.TestCase):
                 self.assertEqual(second.root.winfo_manager(), "grid")
                 instance_count = len(app.CodexGLMWindow.instances)
 
-                second.history_row_ids = ["running-first"]
-                second.history_list.insert("end", "任务一")
-                second.history_list.selection_set(0)
+                second.history_list.selection_set(second.history_row_ids.index("running-first"))
                 second.history_clicked(None)
                 root.update_idletasks()
                 self.assertEqual(first.root.winfo_manager(), "grid")
@@ -207,9 +272,7 @@ class DesktopLayoutTests(unittest.TestCase):
                 self.assertEqual(second.client.thread_id, "running-second")
                 self.assertEqual(app.CodexGLMWindow.running_thread_ids, {"running-first", "running-second"})
 
-                first.history_row_ids = ["running-second"]
-                first.history_list.insert("end", "任务二")
-                first.history_list.selection_set(0)
+                first.history_list.selection_set(first.history_row_ids.index("running-second"))
                 first.history_clicked(None)
                 root.update_idletasks()
                 self.assertEqual(first.root.winfo_manager(), "")
@@ -224,6 +287,9 @@ class DesktopLayoutTests(unittest.TestCase):
                     pass
                 app.CodexGLMWindow.running_thread_ids.clear()
                 app.CodexGLMWindow.running_thread_ids.update(original_running)
+                app.CodexGLMWindow.shared_history.clear()
+                app.CodexGLMWindow.shared_history.update(original_history)
+                app.CodexGLMWindow.shared_history_order[:] = original_order
                 try:
                     if root.winfo_exists():
                         root.destroy()

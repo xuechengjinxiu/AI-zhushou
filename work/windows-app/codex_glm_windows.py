@@ -9,6 +9,8 @@ separate Codex CLI installation.
 from __future__ import annotations
 
 import base64
+import hashlib
+import shutil
 import ctypes
 import ctypes.wintypes as wintypes
 import json
@@ -37,7 +39,7 @@ except ImportError:
 
 DEFAULT_MODEL = "glm-5.3-flash"
 APP_VERSION = "0.6.0"
-APP_BUILD = 43
+APP_BUILD = 47
 AGENT_WATCHDOG_MS = 300_000
 UI_POLL_MS = 16
 UI_BATCH_LIMIT = 300
@@ -56,6 +58,94 @@ DEFAULT_REASONING_EFFORT = "medium"
 DEFAULT_API_ORIGIN = "https://toapis.cn"
 GENERAL_WORKSPACE = "GeneralWorkspace"
 EXECUTION_MODES = {"ask": "按需确认", "full": "完全访问"}
+
+
+USER_QUESTION_INSTRUCTIONS = "当缺少会显著影响结果的信息、偏好或范围且无法从上下文推断时，优先调用 ask_user 工具向用户提问；没有该工具而提供了 request_user_input 时使用后者。每次 1 到 3 个简短问题，尽量给出 2 到 3 个选项，允许自由输入。常规实现细节自行决定，不要反复询问已回答的问题。收到回答后继续原任务；跳过表示未提供答案，不代表批准或同意。"
+USER_QUESTION_TOOL = {
+    "type": "function", "name": "ask_user",
+    "description": "在任务途中向用户提出 1 到 3 个问题，可提供选项。等待回答后继续任务。",
+    "inputSchema": {"type": "object", "properties": {
+        "questions": {"type": "array", "minItems": 1, "maxItems": 3, "items": {
+            "type": "object", "properties": {
+                "id": {"type": "string"}, "header": {"type": "string"}, "question": {"type": "string"},
+                "options": {"type": "array", "maxItems": 4, "items": {
+                    "type": "object", "properties": {"label": {"type": "string"}, "description": {"type": "string"}},
+                    "required": ["label"], "additionalProperties": False}}
+            }, "required": ["id", "question"], "additionalProperties": False}}
+    }, "required": ["questions"], "additionalProperties": False}
+}
+
+
+def valid_user_questions(params: dict) -> list[dict] | None:
+    questions = params.get("questions")
+    if not isinstance(questions, list) or not 1 <= len(questions) <= 3:
+        return None
+    ids = set()
+    for question in questions:
+        if not isinstance(question, dict):
+            return None
+        key, text = question.get("id"), question.get("question")
+        if not isinstance(key, str) or not key or key in ids or not isinstance(text, str) or not text.strip():
+            return None
+        ids.add(key)
+    return questions
+
+
+class UserQuestionCard(ttk.Frame):
+    """Nonmodal task question; resolves once and never preselects an answer."""
+    def __init__(self, parent, questions, on_submit):
+        super().__init__(parent, padding=14)
+        self.questions = questions
+        self.on_submit = on_submit
+        self.controls = []
+        self.values = []
+        self.status = tk.StringVar(value="问题 · 等待你的回答")
+        ttk.Label(self, textvariable=self.status).pack(anchor="w", pady=(0, 8))
+        for question in questions:
+            ttk.Label(self, text=question["question"], wraplength=480, justify="left").pack(anchor="w", pady=(4, 6))
+            selected, freeform = tk.StringVar(), tk.StringVar()
+            options = question.get("options")
+            for option in (options if isinstance(options, list) else [])[:4]:
+                if not isinstance(option, dict) or not isinstance(option.get("label"), str):
+                    continue
+                label = option["label"]
+                description = option.get("description")
+                button = ttk.Radiobutton(self, text=label + (f" · {description}" if description else ""),
+                                         variable=selected, value=label)
+                button.pack(anchor="w", pady=2)
+                self.controls.append(button)
+            ttk.Label(self, text="或自行填写回复").pack(anchor="w", pady=(6, 2))
+            entry = ttk.Entry(self, textvariable=freeform, width=48, show="•" if question.get("isSecret") else "")
+            entry.pack(fill="x", pady=(0, 8))
+            self.controls.append(entry)
+            self.values.append((selected, freeform))
+        actions = ttk.Frame(self)
+        actions.pack(fill="x", pady=(6, 0))
+        for title, skip in [("发送", False), ("跳过", True)]:
+            button = ttk.Button(actions, text=title, command=lambda skip=skip: self.submit(skip))
+            button.pack(side="right", padx=4)
+            self.controls.append(button)
+
+    def submit(self, skip=False):
+        if self.on_submit is None:
+            return
+        answers, summary = {}, []
+        for question, (selected, freeform) in zip(self.questions, self.values):
+            answer = "" if skip else (freeform.get().strip() or selected.get())
+            if not skip and not answer:
+                self.status.set("请回答所有问题，或选择跳过")
+                return
+            answers[question["id"]] = {"answers": [answer] if answer else []}
+            summary.append("已填写私密回答" if question.get("isSecret") else answer)
+        callback = self.on_submit
+        self.finish("已跳过 · 未提供答案" if skip else "已回答 · 继续任务")
+        callback(answers, "已跳过问题" if skip else "；".join(summary))
+
+    def finish(self, status="问题已结束"):
+        self.on_submit = None
+        self.status.set(status)
+        for control in self.controls:
+            control.configure(state="disabled")
 
 
 class NativeWindowsFileDrop:
@@ -140,6 +230,24 @@ def single_line(value: str) -> str:
     return " ".join(value.split())
 
 
+def archived_image_path(path: Path) -> Path:
+    directory = Path(os.environ.get("APPDATA", Path.home() / "AppData/Roaming")) / "CodexGLM/ImageHistory"
+    if path.absolute().parent == directory.absolute():
+        return path
+    key = hashlib.sha256(str(path.absolute()).encode("utf-8")).hexdigest()
+    saved = directory / (key + (path.suffix or ".png"))
+    if saved.is_file():
+        return saved
+    if path.is_file():
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, saved)
+            return saved
+        except OSError:
+            pass
+    return path
+
+
 def local_image_path(value: str, workspace: Path) -> Path | None:
     if not value:
         return None
@@ -151,7 +259,7 @@ def local_image_path(value: str, workspace: Path) -> Path | None:
     elif "://" in value:
         return None
     path = Path(value).expanduser()
-    return path if path.is_absolute() else workspace / path
+    return archived_image_path(path if path.is_absolute() else workspace / path)
 
 
 class ImagePreview:
@@ -455,6 +563,7 @@ class AppServerClient:
         self.resume_after_start_id: str | None = None
         self.watchdog = None
         self.blocking_items: set[str] = set()
+        self.pending_user_questions: dict[str, bool] = {}
         self.command_details: dict[str, tuple[str, str]] = {}
         self.active_command_id: str | None = None
         self.incoming: queue.Queue[tuple[object, dict[str, object] | None]] = queue.Queue()
@@ -467,12 +576,12 @@ class AppServerClient:
 
     def model_progress(self) -> None:
         self.cancel_watchdog()
-        if self.ui.busy and not self.blocking_items:
+        if self.ui.busy and not self.blocking_items and not self.pending_user_questions:
             self.watchdog = self.ui.root.after(AGENT_WATCHDOG_MS, self.model_timed_out)
 
     def model_timed_out(self) -> None:
         self.watchdog = None
-        if not self.ui.busy or self.blocking_items:
+        if not self.ui.busy or self.blocking_items or self.pending_user_questions:
             return
         self.ui.inline_event("等待响应超时", "已连续 5 分钟没有收到新进展，正在恢复连接。", True)
         self.interrupt_turn(completion_status="failed")
@@ -508,7 +617,7 @@ class AppServerClient:
         policy = execution_policy(self.ui.execution_mode, self.workspace)
         config = home / "config.toml"
         config.write_text(
-            f'model = "{self.ui.selected_model}"\nmodel_provider = "glm"\napproval_policy = "{policy["approvalPolicy"]}"\nsandbox_mode = "{policy["sandbox"]}"\nmodel_context_window = 128000\nmodel_auto_compact_token_limit = 112000\n\n[features]\ncode_mode_host = true\nremote_compaction_v2 = false\n\n[model_providers.glm]\nname = "Compatible API"\nbase_url = "{self.ui.api_origin}/v1"\nenv_key = "TOAPIS_TOKEN"\nwire_api = "responses"\nrequest_max_retries = 0\nstream_max_retries = 5\nstream_idle_timeout_ms = 180000\n',
+            f'model = "{self.ui.selected_model}"\nmodel_provider = "glm"\napproval_policy = "{policy["approvalPolicy"]}"\nsandbox_mode = "{policy["sandbox"]}"\nmodel_context_window = 128000\nmodel_auto_compact_token_limit = 112000\n\n[features]\ncode_mode_host = true\nremote_compaction_v2 = false\ndefault_mode_request_user_input = true\n\n[model_providers.glm]\nname = "Compatible API"\nbase_url = "{self.ui.api_origin}/v1"\nenv_key = "TOAPIS_TOKEN"\nwire_api = "responses"\nrequest_max_retries = 0\nstream_max_retries = 5\nstream_idle_timeout_ms = 180000\n',
             encoding="utf-8",
         )
         env = os.environ.copy()
@@ -536,6 +645,7 @@ class AppServerClient:
             self.ui.server_error("App Server 启动失败", str(exc))
 
     def stop(self) -> None:
+        self.clear_user_questions()
         self.cancel_watchdog()
         self.blocking_items.clear()
         self.command_details.clear()
@@ -569,6 +679,28 @@ class AppServerClient:
 
     def response(self, request_id: object, result: dict[str, object]) -> None:
         self.send({"id": request_id, "result": result})
+
+    def clear_user_questions(self) -> None:
+        self.pending_user_questions.clear()
+        if hasattr(self.ui, "close_user_questions"):
+            self.ui.close_user_questions()
+
+    def request_user_questions(self, request_id, params, dynamic=False) -> None:
+        if valid_user_questions(params) is None:
+            self.response(request_id, {"success": False, "contentItems": [{"type": "inputText", "text": "问题格式无效：提供 1 到 3 个具有唯一 id 和 question 的问题。"}]} if dynamic else {"answers": {}})
+            return
+        self.pending_user_questions[str(request_id)] = dynamic
+        self.cancel_watchdog()
+        self.ui.server_request(request_id, "local/userQuestions", params)
+
+    def answer_user_questions(self, request_id, answers) -> None:
+        key = str(request_id)
+        if key not in self.pending_user_questions:
+            return
+        dynamic = self.pending_user_questions.pop(key)
+        result = {"answers": answers}
+        self.response(request_id, {"success": True, "contentItems": [{"type": "inputText", "text": json.dumps(result, ensure_ascii=False)}]} if dynamic else result)
+        self.model_progress()
 
     def _read_loop(self) -> None:
         process = self.process
@@ -650,7 +782,13 @@ class AppServerClient:
             method = text_value(message.get("method")) or ""
             params = message.get("params") if isinstance(message.get("params"), dict) else {}
             if "id" in message:
-                if method == "item/tool/call":
+                if params.get("threadId") and params["threadId"] != self.thread_id:
+                    return
+                if params.get("turnId") and (not self.ui.busy or (self.active_turn_id and params["turnId"] != self.active_turn_id)):
+                    return
+                if method == "item/tool/requestUserInput":
+                    self.request_user_questions(message["id"], params)
+                elif method == "item/tool/call":
                     self._dynamic_tool(message["id"], params)
                 else:
                     self.ui.server_request(message["id"], method, params)
@@ -688,11 +826,14 @@ class AppServerClient:
         elif kind == "start":
             thread = result.get("thread") if isinstance(result.get("thread"), dict) else {}
             self.thread_id = text_value(thread.get("id"))
+            type(self.ui).sync_history([thread])
+            self.refresh_history()
             self.ui.server_status("已连接", "green")
             self.ui.inline_event("会话已准备好", self.workspace)
         elif kind == "resume":
             thread = result.get("thread") if isinstance(result.get("thread"), dict) else {}
             self.thread_id = text_value(thread.get("id"))
+            type(self.ui).sync_history([thread])
             self.ui.resume_thread(thread)
         elif kind == "turn_start":
             turn = result.get("turn") if isinstance(result.get("turn"), dict) else {}
@@ -703,7 +844,7 @@ class AppServerClient:
 
     def _thread_params(self) -> dict[str, object]:
         policy = execution_policy(self.ui.execution_mode, self.workspace)
-        return {"cwd": self.workspace, "model": self.ui.selected_model, "modelProvider": "glm", "approvalPolicy": policy["approvalPolicy"], "sandbox": policy["sandbox"], "developerInstructions": "当用户要求生成、绘制或创作图片时，调用 generate_image 工具。用户可以通过附件发送本地文件或文件夹：图片和音频会作为专用输入提供，其他附件以 mention 提供名称和绝对路径。需要了解内容时，主动使用文件或命令工具读取该路径，路径可能包含空格或中文。对于 PDF、Office、CAD、视频、压缩包等格式，先检查文件类型并尝试本机可用解析工具；没有解析能力时说明具体限制，不要只根据文件名猜测，也不要声称没有收到附件。当消息包含[筑水帮手附件上下文]时，桌面端已确认所列路径存在且可读；必须先用文件或命令工具检查绝对路径，不得在检查前声称未收到或要求重传。", "dynamicTools": [{"type": "function", "name": "generate_image", "description": "使用 ToAPIs GPT-Image-2.5 生成图片并保存到当前工作区。", "inputSchema": {"type": "object", "properties": {"prompt": {"type": "string"}, "model": {"type": "string"}, "size": {"type": "string"}, "resolution": {"type": "string"}}, "required": ["prompt"]}}]}
+        return {"cwd": self.workspace, "model": self.ui.selected_model, "modelProvider": "glm", "approvalPolicy": policy["approvalPolicy"], "sandbox": policy["sandbox"], "developerInstructions": USER_QUESTION_INSTRUCTIONS + "\n" + "当用户要求生成、绘制或创作图片时，调用 generate_image 工具。用户可以通过附件发送本地文件或文件夹：图片和音频会作为专用输入提供，其他附件以 mention 提供名称和绝对路径。需要了解内容时，主动使用文件或命令工具读取该路径，路径可能包含空格或中文。对于 PDF、Office、CAD、视频、压缩包等格式，先检查文件类型并尝试本机可用解析工具；没有解析能力时说明具体限制，不要只根据文件名猜测，也不要声称没有收到附件。当消息包含[筑水帮手附件上下文]时，桌面端已确认所列路径存在且可读；必须先用文件或命令工具检查绝对路径，不得在检查前声称未收到或要求重传。", "dynamicTools": [USER_QUESTION_TOOL, {"type": "function", "name": "generate_image", "description": "使用 ToAPIs GPT-Image-2.5 生成图片并保存到当前工作区。", "inputSchema": {"type": "object", "properties": {"prompt": {"type": "string"}, "model": {"type": "string"}, "size": {"type": "string"}, "resolution": {"type": "string"}}, "required": ["prompt"]}}]}
 
     def send_turn(self, inputs: list[dict[str, object]]) -> None:
         if not self.thread_id:
@@ -773,7 +914,7 @@ class AppServerClient:
 
     def resume(self, thread_id: str) -> None:
         policy = execution_policy(self.ui.execution_mode, self.workspace)
-        self.thread_resume_id = self.request("thread/resume", {"threadId": thread_id, "model": self.ui.selected_model, "modelProvider": "glm", "approvalPolicy": policy["approvalPolicy"], "sandbox": policy["sandbox"], "config": {"model_reasoning_effort": self.ui.selected_reasoning_effort}}, "resume")
+        self.thread_resume_id = self.request("thread/resume", {"threadId": thread_id, "developerInstructions": self._thread_params()["developerInstructions"], "model": self.ui.selected_model, "modelProvider": "glm", "approvalPolicy": policy["approvalPolicy"], "sandbox": policy["sandbox"], "config": {"model_reasoning_effort": self.ui.selected_reasoning_effort}}, "resume")
 
     def delete(self, thread_id: str) -> None:
         self.delete_target = thread_id
@@ -785,7 +926,12 @@ class AppServerClient:
         event_turn = params.get("turnId") or (params.get("turn") or {}).get("id")
         if event_turn and (not self.ui.busy or (self.active_turn_id and event_turn != self.active_turn_id)):
             return
-        if method == "turn/started":
+        if method == "serverRequest/resolved":
+            request_id = params.get("requestId")
+            self.pending_user_questions.pop(str(request_id), None)
+            self.ui.server_request(request_id, "local/userQuestionsResolved", {})
+            self.model_progress()
+        elif method == "turn/started":
             turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
             self.active_turn_id = text_value(turn.get("id"))
             self.ui.turn_server_started()
@@ -873,9 +1019,6 @@ class AppServerClient:
                 self.ui.turn_completed("failed")
 
     def _dynamic_tool(self, request_id: object, params: dict[str, object]) -> None:
-        if text_value(params.get("tool")) != "generate_image":
-            self.response(request_id, {"success": False, "contentItems": [{"type": "inputText", "text": "未知工具"}]})
-            return
         args = params.get("arguments")
         if isinstance(args, str):
             try:
@@ -884,6 +1027,13 @@ class AppServerClient:
                 args = {}
         if not isinstance(args, dict):
             args = {}
+        tool = text_value(params.get("tool"))
+        if tool == "ask_user":
+            self.request_user_questions(request_id, args, dynamic=True)
+            return
+        if tool != "generate_image":
+            self.response(request_id, {"success": False, "contentItems": [{"type": "inputText", "text": "未知工具"}]})
+            return
         self.ui.inline_event("Agent 调用图片生成", text_value(args.get("prompt")) or "")
 
         def work() -> None:
@@ -905,6 +1055,8 @@ class CodexGLMWindow:
     application_root: tk.Misc | None = None
     native_drop_target: NativeWindowsFileDrop | None = None
     running_thread_ids: set[str] = set()
+    shared_history: dict[str, dict[str, object]] = {}
+    shared_history_order: list[str] = []
     running_spinner_frames = ("◴", "◷", "◶", "◵")
     running_spinner_index = 0
     running_spinner_timer = None
@@ -947,6 +1099,7 @@ class CodexGLMWindow:
         self.history_row_ids: list[str | None] = []
         self.history_row_base_titles: list[str] = []
         self.history_row_titles: list[str] = []
+        self.rendered_history_titles: list[str] = []
         self.image_buttons: list[tk.Button] = []
         self.attachment_photos: list[object] = []
         self.native_drop_enabled = False
@@ -1014,6 +1167,9 @@ class CodexGLMWindow:
         live = cls._live_windows()
         if selected not in live:
             return
+        selected._render_history(cls._shared_history_snapshot())
+        selected.root.grid()
+        selected.root.tkraise()
         for window in live:
             if window is selected:
                 continue
@@ -1021,11 +1177,6 @@ class CodexGLMWindow:
                 window.root.grid_remove()
             except tk.TclError:
                 pass
-        try:
-            selected.root.grid()
-            selected.root.tkraise()
-        except tk.TclError:
-            pass
         if selected in cls.activation_order:
             cls.activation_order.remove(selected)
         cls.activation_order.append(selected)
@@ -1097,6 +1248,44 @@ class CodexGLMWindow:
             (f"  {glyph} " + base[2:]) if thread_id and thread_id in self.running_thread_ids else base
             for thread_id, base in zip(self.history_row_ids, self.history_row_base_titles)
         ]
+
+    @classmethod
+    def _shared_history_snapshot(cls) -> list[dict[str, object]]:
+        threads = dict(cls.shared_history)
+        for window in cls.instances:
+            thread_id = window.client.thread_id or window.resume_thread_id
+            if thread_id and thread_id not in threads:
+                threads[thread_id] = {"id": thread_id,
+                                      "cwd": str(window.workspace or "通用会话"),
+                                      "preview": "正在进行的会话"}
+        order = [window.client.thread_id or window.resume_thread_id for window in cls.instances]
+        ids = list(dict.fromkeys([value for value in order if value] + cls.shared_history_order))
+        return [threads[thread_id] for thread_id in ids if thread_id in threads]
+
+    @classmethod
+    def sync_history(cls, incoming: list[object]) -> None:
+        for item in incoming:
+            if not isinstance(item, dict):
+                continue
+            thread_id = text_value(item.get("id"))
+            if not thread_id:
+                continue
+            if thread_id not in cls.shared_history:
+                cls.shared_history_order.insert(0, thread_id)
+            entry = dict(cls.shared_history.get(thread_id, {"id": thread_id}))
+            for key in ("preview", "cwd"):
+                if key in item:
+                    entry[key] = item[key]
+            cls.shared_history[thread_id] = entry
+        snapshot = cls._shared_history_snapshot()
+        for window in tuple(cls.instances):
+            window._render_history(snapshot)
+
+    @classmethod
+    def forget_history(cls, thread_id: str) -> None:
+        cls.shared_history.pop(thread_id, None)
+        cls.shared_history_order[:] = [value for value in cls.shared_history_order if value != thread_id]
+        cls.sync_history([])
 
     def open_task_window(self, workspace: Path | None = None,
                          resume_thread_id: str | None = None) -> None:
@@ -1880,7 +2069,7 @@ class CodexGLMWindow:
         if not self.busy:
             return
         self.stop_button.configure(state="disabled")
-        self.inline_event("任务已停止", "正在清理旧连接并恢复当前会话")
+        self.inline_event("任务已暂停", "点击开始后自动继续当前任务")
         self.client.interrupt_turn()
 
     def _resume_paused_turn(self) -> None:
@@ -1890,10 +2079,11 @@ class CodexGLMWindow:
         self.paused = False
         self.busy = True
         self.stop_button.configure(text="■", state="normal")
-        self.permission_combo.configure(state="disabled")
-        self.send_button.grid_remove()
         self.stop_button.grid()
-        self.client.send_turn([{"type": "text", "text": "继续完成刚才尚未完成的任务，接着当前会话状态继续。"}])
+        self.send_button.grid_remove()
+        self.permission_combo.configure(state="disabled")
+        # Empty input continues from saved context without adding a user message.
+        self.client.send_turn([])
 
     def append_chat(self, role: str, content: str, tag: str) -> None:
         self.chat.configure(state="normal")
@@ -2032,6 +2222,7 @@ class CodexGLMWindow:
             self.root.after(500, self.client.refresh_history)
 
     def turn_completed(self, status: str) -> None:
+        self.client.clear_user_questions()
         was_busy = self.busy
         status = (status or "").lower()
         if status != "completed":
@@ -2087,7 +2278,7 @@ class CodexGLMWindow:
         self.inline_event("已调整方向", "新指令已发送给当前 Agent")
 
     def interrupt_requested(self) -> None:
-        self.inline_event("任务已停止", "正在清理旧连接并恢复当前会话")
+        self.inline_event("任务已暂停", "点击开始后自动继续当前任务")
 
     def turn_server_started(self) -> None:
         if self.busy:
@@ -2207,8 +2398,15 @@ class CodexGLMWindow:
         self.reasoning_finished = False
 
     def update_history(self, threads: list[object]) -> None:
+        type(self).sync_history(threads)
+
+    def _render_history(self, threads: list[dict[str, object]]) -> None:
+        previous_ids = self.history_row_ids
+        previous_base_titles = self.history_row_base_titles
+        previous_titles = self.history_row_titles
+        selected_ids = [previous_ids[index] for index in self.history_list.curselection()
+                        if index < len(previous_ids)]
         self.history = [item for item in threads if isinstance(item, dict) and text_value(item.get("id"))]
-        self.history_list.delete(0, "end")
         self.history_row_ids = []
         self.history_row_base_titles = []
         self.history_row_titles = []
@@ -2220,7 +2418,6 @@ class CodexGLMWindow:
                 group_title = f"[{single_line(group)}]"
                 self.history_row_base_titles.append(group_title)
                 self.history_row_titles.append(group_title)
-                self.history_list.insert("end", self.history_row_titles[-1])
                 self.history_row_ids.append(None)
                 last_group = group
             self.history_row_ids.append(text_value(item.get("id")) or "")
@@ -2228,8 +2425,15 @@ class CodexGLMWindow:
             self.history_row_base_titles.append(f"  {preview}")
             running = self.running_spinner_frames[self.running_spinner_index] + " " if text_value(item.get("id")) in self.running_thread_ids else ""
             self.history_row_titles.append(f"  {running}{preview}")
-            self.history_list.insert("end", self.history_row_titles[-1])
+        if (self.history_row_ids == previous_ids
+                and self.history_row_base_titles == previous_base_titles
+                and self.history_row_titles == previous_titles):
+            return
         self.fit_history_titles()
+        self.history_list.selection_clear(0, "end")
+        for index, thread_id in enumerate(self.history_row_ids):
+            if thread_id in selected_ids and thread_id is not None:
+                self.history_list.selection_set(index)
 
     def fit_history_titles(self, _event=None) -> None:
         width = self.history_list.winfo_width() - 12
@@ -2238,7 +2442,7 @@ class CodexGLMWindow:
         selected = self.history_list.curselection()
         origin = self.history_list.yview()[0]
         font = tkfont.Font(font=self.history_list.cget("font"))
-        self.history_list.delete(0, "end")
+        rendered = []
         for title in self.history_row_titles:
             if font.measure(title) > width:
                 low, high = 0, len(title)
@@ -2249,10 +2453,23 @@ class CodexGLMWindow:
                     else:
                         high = middle - 1
                 title = title[:low] + "…"
-            self.history_list.insert("end", title)
-        for index in selected:
-            self.history_list.selection_set(index)
-        self.history_list.yview_moveto(origin)
+            rendered.append(title)
+        if len(rendered) != len(self.rendered_history_titles):
+            self.history_list.delete(0, "end")
+            for title in rendered:
+                self.history_list.insert("end", title)
+        else:
+            for index, title in enumerate(rendered):
+                if title != self.rendered_history_titles[index]:
+                    self.history_list.delete(index)
+                    self.history_list.insert(index, title)
+        if rendered != self.rendered_history_titles:
+            self.history_list.selection_clear(0, "end")
+            for index in selected:
+                if index < len(rendered):
+                    self.history_list.selection_set(index)
+            self.history_list.yview_moveto(origin)
+        self.rendered_history_titles = rendered
 
     def history_clicked(self, _event: tk.Event) -> None:
         index = self.history_list.curselection()
@@ -2324,6 +2541,18 @@ class CodexGLMWindow:
                             self.append_chat("你", value, "user")
                     elif kind == "agentMessage" and text_value(item.get("text")):
                         self.append_chat("GLM Agent", text_value(item.get("text")) or "", "agent")
+                    elif kind == "dynamicToolCall" and item.get("tool") == "generate_image":
+                        for part in item.get("contentItems") or []:
+                            if not isinstance(part, dict):
+                                continue
+                            value = text_value(part.get("imageUrl")) if part.get("type") == "inputImage" else None
+                            text = text_value(part.get("text")) or ""
+                            marker = "图片已成功生成并保存到："
+                            if not value and marker in text:
+                                value = text.split(marker, 1)[1].strip()
+                            path = local_image_path(value or "", Path(cwd or self.client.workspace))
+                            if path:
+                                self.image_ready(path)
                     elif kind == "imageView":
                         path = local_image_path(text_value(item.get("path")) or "", Path(cwd or self.client.workspace))
                         if path:
@@ -2339,10 +2568,15 @@ class CodexGLMWindow:
             self.inline_event("历史会话删除失败", error, True)
             return
         self.inline_event("历史会话已删除")
+        type(self).forget_history(thread_id)
         if self.client.thread_id == thread_id:
             self.new_task()
 
     def image_ready(self, path: Path) -> None:
+        path = archived_image_path(path)
+        if not path.is_file():
+            self.append_chat("图片", "图片文件已失效，无法恢复原图：" + path.name, "agent")
+            return
         self.inline_event("查看图片", path.name)
         self.chat.configure(state="normal")
         button = tk.Button(self.chat, text="查看图片", bg="#333333", fg="#dddddd",
@@ -2409,7 +2643,51 @@ class CodexGLMWindow:
         self.inline_event(title, detail, True)
         messagebox.showerror(title, detail, parent=self.root)
 
+    def close_user_questions(self) -> None:
+        for card in getattr(self, "question_cards", {}).values():
+            try:
+                card.finish()
+            except tk.TclError:
+                pass
+        self.question_cards = {}
+
+    def show_user_questions(self, request_id, params) -> None:
+        questions = valid_user_questions(params)
+        if questions is None:
+            return
+        if not hasattr(self, "question_cards"):
+            self.question_cards = {}
+        key = str(request_id)
+        if key in self.question_cards:
+            return
+        self.agent_message_done()
+        def submit(answers, summary):
+            if self.question_cards.pop(key, None) is None:
+                return
+            self.client.answer_user_questions(request_id, answers)
+            self.inline_event("你的回答", summary)
+            self.server_status("执行中", "orange")
+        card = UserQuestionCard(self.chat, questions, submit)
+        self.question_cards[key] = card
+        self.chat.configure(state="normal")
+        self.chat.insert("end", "\n")
+        self.chat.window_create("end", window=card, padx=14, pady=8)
+        self.chat.insert("end", "\n")
+        self.chat.configure(state="disabled")
+        self.chat.see("end")
+        self.server_status("等待你的回答", "orange")
+
     def server_request(self, request_id: object, method: str, params: dict[str, object]) -> None:
+        if method == "local/userQuestions":
+            self.show_user_questions(request_id, params)
+            return
+        if method == "local/userQuestionsResolved":
+            card = getattr(self, "question_cards", {}).pop(str(request_id), None)
+            if card is not None:
+                card.finish()
+                if self.busy:
+                    self.server_status("执行中", "orange")
+            return
         if method in {"item/commandExecution/requestApproval", "item/fileChange/requestApproval", "execCommandApproval", "applyPatchApproval"}:
             command = text_value(params.get("command")) or text_value(params.get("reason")) or "Agent 请求执行一项操作"
             if self.execution_mode == "full":

@@ -1,5 +1,7 @@
-# 筑水帮手 Windows v0.6.0 · build43
+# 筑水帮手 Windows v0.6.0 · build47
 
+build47 修复单宿主窗口下并行会话切换的布局闪动，并保持运行中的会话始终出现在共享历史列表；侧栏只更新变化的行。
+build45 修复暂停后点击开始只恢复连接的问题：点击 ▶ 后自动从原会话上下文续跑，不要求重新输入，也不新增用户提示词；连接恢复期间的开始操作会等待并且只续跑一次。
 这是一个独立的 Windows 桌面客户端。它把官方 Codex App Server 一起打包，不要求同事另外安装 Codex CLI。客户端默认使用 `glm-5.3-flash`，也可以在输入框下方切换到其他已配置模型，通过 ToAPIs 兼容接口访问模型。左侧历史栏与右侧工作栏可以拖动调整宽度；整块思考摘要可点击展开或收起；命令记录可以点击查看完整命令及输出；运行中的历史任务显示旋转指示，切换会话后任务仍在后台执行。
 
 build38 把多任务改为真正的单窗口结构：应用始终只有一个 Windows 主窗口，每个任务保留独立的 App Server 客户端、会话界面和运行状态；点击历史任务时只切换主窗口内部的会话视图，其他任务在后台继续执行。任务切换不再创建、关闭或隐藏额外的系统窗口。
@@ -25,7 +27,7 @@ cd work\windows-app
 
 - `dist\Codex GLM\Codex GLM.exe` 是可运行目录版；
 - `outputs\Codex-GLM-Windows-x64.zip` 是可发给同事的压缩包。
-- `outputs\Zhushui-Windows-x64-v0.6.0-build43.zip` 是同一份带版本号的运行包，旁边有 SHA-256 校验文件。
+- `outputs\Zhushui-Windows-x64-v0.6.0-build47.zip` 是同一份带版本号的运行包，旁边有 SHA-256 校验文件。
 
 构建脚本会在压缩前把程序复制到一个临时目录，并真实启动打包后的 EXE 做离线自检。自检覆盖 `_ctypes/libffi`、SSL、Windows DPAPI、Tk 界面、停止/调整方向状态切换、输入滚动、附件布局、侧边栏省略、图片预览与 Esc 关闭，以及内置 App Server 和 Code Mode Host。任一检查失败时脚本会直接失败，不会生成新的可分发 ZIP。构建同时兼容 Python.org 和把运行库放在 `Library\bin` 的 Conda 类 Python 布局；是否可用以 EXE 的实际自检结果为准，不依赖某个固定 DLL 文件名。
 
