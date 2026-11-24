@@ -1,5 +1,7 @@
 """Offline UI checks shared by source tests and the relocated Windows EXE."""
 
+from io import StringIO
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -38,7 +40,7 @@ def run_ui_checks(window) -> None:
                 window.input.insert("1.0", long_text)
                 pump_events()
                 window.fit_history_titles()
-                title = window.history_list.get(window.history_row_ids.index("history-1"))
+                title = window.history_buttons["history-1"].cget("text")
                 assert "\n" not in title and "\r" not in title and "\u2028" not in title
                 assert title.endswith("…"), title
                 assert not window.input_scrollbar.winfo_ismapped()
@@ -63,9 +65,15 @@ def run_ui_checks(window) -> None:
                     assert window.attachment_bar.winfo_rooty() + window.attachment_bar.winfo_height() <= window.input.winfo_rooty()
                     assert len(window.attachment_cards.winfo_children()) == len(files)
 
-        # A long queue stays bounded and every message remains visible by scrolling.
+        # The queue stays compact with one item and scrolls when it grows.
         window.busy = True
-        for index in range(8):
+        window.queue_pending_direction([{"type": "text", "text": "排队问题 0"}], "排队问题 0")
+        pump_events()
+        assert window.pending_scrollbar.winfo_height() <= window.pending_canvas.winfo_height() + 2
+        assert window.pending_bar.winfo_height() <= (window.pending_canvas.winfo_height()
+                                                   + window.pending_action.winfo_height() + 50)
+        assert window.pending_rows.winfo_children()[0].winfo_rooty() == window.pending_canvas.winfo_rooty()
+        for index in range(1, 8):
             window.queue_pending_direction([{"type": "text", "text": f"排队问题 {index}"}], f"排队问题 {index}")
         pump_events()
         assert len(window.pending_rows.winfo_children()) == 8
@@ -148,6 +156,20 @@ def run_ui_checks(window) -> None:
         assert window.expanded_command_index is None
         assert window.events.get(command_row).startswith("› ")
 
+        window.current_assistant = True
+        window.activity_update("修改文件", "已生成补丁")
+        window.command_update("ui-check-command", "python --version", "Python 3.11", True)
+        assert window.current_assistant
+        window.chat.configure(state="normal")
+        window.chat.delete("1.0", "end")
+        window.chat.insert("end", "前一段回答")
+        window.chat.configure(state="disabled")
+        window.current_assistant = False
+        window.agent_delta("后一段回答")
+        assert window.chat.get("1.0", "end-1c") == "前一段回答\n\nAgent\n后一段回答"
+        window.inline_event("执行状态")
+        assert "后一段回答\n\n✓ 执行状态\n" in window.chat.get("1.0", "end-1c")
+
         assert not window.marquee_active
         window.busy = True
         window.turn_started()
@@ -228,4 +250,175 @@ def run_ui_checks(window) -> None:
         window.image_preview.close()
         window.clear_chat()
         assert not window.image_buttons
+        window.input.delete("1.0", "end")
+        run_history_group_check(window, directory)
+        run_retry_check(window, image)
+        run_question_check(window)
+
+
+def run_question_check(window) -> None:
+    client = window.client
+    original_stdin, original_busy = client.stdin, window.busy
+    window.clear_chat()
+    window.busy = True
+    params = {"questions": [{"id": "style", "question": "请填写下一步"}]}
+    try:
+        client._handle({"id": 701, "method": "item/tool/requestUserInput", "params": params})
+        window.agent_delta("执行记录\n" * 80)
+        client._handle({"id": 702, "method": "item/tool/call", "params": {"tool": "ask_user", "arguments": params}})
+        first, second = window.question_cards.values()
+        assert window.pending_questions_button.cget("text") == "待回答 (2)"
+        window.chat.yview_moveto(1)
+        window.pending_questions_button.invoke()
+        assert window.chat.yview()[0] < 0.5
+        first.values[0][1].set("第一张")
+        client.stdin = None
+        first.send_button.invoke()
+        assert first.status.get() == "回复未发送" and "701" in client.pending_user_questions
+        assert first.values[0][1].get() == "第一张"
+        pipe = StringIO()
+        client.stdin = pipe
+        first.send_button.invoke()
+        assert first.status.get() == "已发送" and second.on_submit is not None
+        assert window.status.cget("text") == "● 等待你的回答"
+        assert window.pending_questions_button.cget("text") == "待回答 (1)"
+        client._notification("serverRequest/resolved", {"requestId": 701})
+        second.values[0][1].set("第二张")
+        second.send_button.invoke()
+        assert not window.question_cards and not window.pending_questions_button.winfo_manager()
+        first_reply, second_reply = map(json.loads, pipe.getvalue().splitlines())
+        assert first_reply == {"id": 701, "result": {"answers": {"style": {"answers": ["第一张"]}}}}
+        assert second_reply["id"] == 702
+        assert json.loads(second_reply["result"]["contentItems"][0]["text"])["answers"]["style"]["answers"] == ["第二张"]
+    finally:
+        client.stdin, window.busy = original_stdin, original_busy
+        client.cancel_watchdog()
+        window.clear_chat()
+
+
+def run_history_group_check(window, directory: Path) -> None:
+    from unittest.mock import patch
+
+    project = directory / "first" / "同名项目"
+    other = directory / "second" / project.name
+    window._render_history([
+        {"id": "group-a-1", "cwd": str(project), "preview": "第一段"},
+        {"id": "group-b-1", "cwd": str(other), "preview": "另一项目"},
+        {"id": "group-a-2", "cwd": str(project / "."), "preview": "第二段"},
+        {"id": "general", "cwd": "", "preview": "通用历史"},
+    ])
+    a_key = window._history_path(str(project))
+    b_key = window._history_path(str(other))
+    assert list(window.history_groups) == [a_key, b_key, window.general_history_path]
+    assert window.history_buttons["group-a-2"].grid_info()["row"] < window.history_headers[b_key][0].grid_info()["row"]
+    with patch.object(window, "open_task_window") as open_task:
+        window.history_headers[a_key][3].invoke()
+        open_task.assert_called_once_with(workspace=project)
+    client = window.client
+    previous_process, previous_send = client.process, client.send
+    previous_initialized, previous_thread = client.initialized, client.thread_id
+    calls = []
+    client.process = SimpleNamespace(poll=lambda: None)
+    client.send = calls.append
+    client.initialized = True
+    try:
+        with patch("tkinter.messagebox.askyesno", return_value=True) as confirm:
+            window.running_thread_ids.add("group-a-1")
+            try:
+                window.delete_history_group(a_key)
+                confirm.assert_not_called()
+            finally:
+                window.running_thread_ids.discard("group-a-1")
+            # On Windows, posting a native menu can block until pointer input.
+            with patch.object(window, "_popup_history_menu") as popup:
+                window.history_headers[a_key][2].invoke()
+                menu = popup.call_args.args[0]
+                try:
+                    menu.invoke("删除此组的全部历史会话")
+                finally:
+                    menu.destroy()
+            confirm.assert_called_once()
+        deletes = [call for call in calls if call["method"] == "thread/delete"]
+        assert [call["params"]["threadId"] for call in deletes] == ["group-a-1", "group-a-2"]
+        with patch.object(window, "history_deleted", wraps=window.history_deleted) as completed:
+            client._handle({"id": deletes[1]["id"], "error": {"message": "模拟删除失败"}})
+            completed.assert_not_called()
+            client._handle({"id": deletes[0]["id"], "result": {}})
+            completed.assert_called_once_with({"group-a-2": "模拟删除失败", "group-a-1": None})
+        assert not window.deleting_history_ids
+        assert "极高" in window.reasoning_combo.cget("values")
+        with patch.object(client, "model_progress"), patch.object(window, "turn_started"):
+            client.thread_id = "group-reasoning-test"
+            window.reasoning_var.set("极高")
+            window.reasoning_changed()
+            client.send_turn([{"type": "text", "text": "测试"}])
+            assert calls[-1]["params"]["effort"] == "xhigh"
+    finally:
+        client.process, client.send, client.initialized = previous_process, previous_send, previous_initialized
+        client.thread_id = previous_thread
+        window.clear_chat()
+
+
+def run_retry_check(window, image: Path) -> None:
+    client = window.client
+    original_process, original_send = client.process, client.send
+    calls = []
+    client.process = SimpleNamespace(poll=lambda: None)
+    client.send = calls.append
+    client.initialized = True
+    try:
+        client.request("thread/resume", {}, "resume")
+        client._handle({"id": calls[-1]["id"], "result": {"thread": {
+            "id": "retry-test", "cwd": str(image.parent), "turns": [
+                {"id": "first", "items": [
+                    {"type": "userMessage", "content": [{"type": "text", "text": "保留这条消息"}]},
+                    {"type": "agentMessage", "text": "保留这条回复"},
+                ]},
+                {"id": "last", "status": "failed", "items": [
+                    {"type": "userMessage", "content": [
+                        {"type": "text", "text": "旧的最后一条消息"},
+                        {"type": "localImage", "path": str(image)},
+                    ]},
+                    {"type": "agentMessage", "text": "这里是旧结果"},
+                ]},
+            ],
+        }}})
+        window.retry_widget.invoke()
+        assert window.retry_editor.get("1.0", "end-1c") == "旧的最后一条消息"
+        window.retry_cancel.invoke()
+        assert len(calls) == 1
+        window.retry_widget.invoke()
+        window.retry_editor.delete("1.0", "end")
+        window.retry_editor.insert("1.0", "改过的最后一条消息")
+        window.input.insert("1.0", "保留主输入框草稿")
+        window.retry_send.invoke()
+        assert calls[-1]["method"] == "thread/revert"
+        assert calls[-1]["params"]["beforeTurnId"] == "last"
+        client._handle({"id": calls[-1]["id"], "error": {"message": "thread/revert only supports paginated threads"}})
+        assert calls[-1]["method"] == "thread/rollback"
+        client._handle({"id": calls[-1]["id"], "error": {"message": "测试撤回失败"}})
+        assert not any(call["method"] == "turn/start" for call in calls)
+        assert "这里是旧结果" in window.chat.get("1.0", "end-1c")
+        assert window.retry_editor.get("1.0", "end-1c") == "改过的最后一条消息"
+        window.retry_send.invoke()
+        reply = {"id": calls[-1]["id"], "result": {"thread": {"id": "retry-test", "turns": []}}}
+        client._handle(reply)
+        client._handle(reply)
+        starts = [call for call in calls if call["method"] == "turn/start"]
+        assert len(starts) == 1
+        assert starts[0]["params"]["input"] == [
+            {"type": "text", "text": "改过的最后一条消息"},
+            {"type": "localImage", "path": str(image)},
+        ]
+        transcript = window.chat.get("1.0", "end-1c")
+        assert "保留这条消息" in transcript and "保留这条回复" in transcript
+        assert "旧的最后一条消息" not in transcript and "这里是旧结果" not in transcript
+        assert transcript.count("改过的最后一条消息") == 1
+        assert window.input.get("1.0", "end-1c") == "保留主输入框草稿"
+        client._handle({"id": starts[0]["id"], "result": {"turn": {"id": "retried"}}})
+        client._notification("turn/completed", {"threadId": "retry-test", "turn": {"id": "retried", "status": "failed"}})
+        assert window.retry_widget is not None
+    finally:
+        client.process, client.send = original_process, original_send
+        window.clear_chat()
         window.input.delete("1.0", "end")

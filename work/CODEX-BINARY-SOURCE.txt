@@ -1,19 +1,22 @@
-Codex App Server binary
+Codex runtime binary sources
 
 Project: https://github.com/openai/codex
-Component: codex app-server
+License: Apache License 2.0
+
+ARM64 build
 Version: codex-cli 0.154.0-alpha.6.2
 Target: aarch64-apple-darwin
-License: Apache License 2.0
-SHA-256: a1d2f191e70023ed7afd619bc70530f26067a085926e03bae50cf5c0f8298bcf
+Source: locally installed official OpenAI Codex distribution
+App Server SHA-256: a1d2f191e70023ed7afd619bc70530f26067a085926e03bae50cf5c0f8298bcf
+Code Mode Host SHA-256: 35ce5aa1789c994e1cd2d1be134e7156fe4aebdd4d463bc5330e165c2cf925095
 
-Codex Code Mode Host binary
+Intel x86_64 build
+Version: 0.154.0
+Target: x86_64-apple-darwin
+Package: @openai/codex@0.154.0-darwin-x64
+Package integrity: sha512-2aqz+72Hop8PF2RYglQ4JnGjm3OlRIrTykJIT0hyLeUgM6NCFy09RgTmqRCoWliKQZjEn9jjZqUEp7QujAj77g==
+App Server SHA-256: b0e26f09819c4b27f621853800c29f95ac5d526ad9b88ab641de4db86835718d
+Code Mode Host SHA-256: c558d3ebbd3b810e6e30ef5bb90c50db4807f566073dbdd04f015659ec9dddf9
 
-Component: codex-code-mode-host
-Target: aarch64-apple-darwin
-SHA-256: 35ce5aa1789c994e1cd2dbe134e7156fe4aebdd4d463bc5330e165c2cf925095
-
-The executable in this application was copied from the locally installed
-official OpenAI Codex distribution because the GitHub release CDN was not
-reachable during this build. It is self-contained and does not depend on a
-Codex CLI installation on the destination Mac.
+Each build bundles the App Server and Code Mode Host for its target architecture.
+The app is self-contained and does not require a separate Codex CLI installation.

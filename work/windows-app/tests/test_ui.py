@@ -93,6 +93,8 @@ class PendingQueueTests(unittest.TestCase):
         self.window.busy = True
         self.window.paused = False
         self.window.resume_requested = False
+        self.window.processing_started_at = None
+        self.window.processing_timer = None
         self.window.client = SimpleNamespace(thread_id="thread-a", can_send_turn=True,
             can_steer_turn=True, send_turn=Mock(), steer_turn=Mock(), clear_user_questions=Mock())
         self.window.root = Mock()
@@ -238,17 +240,15 @@ class DesktopLayoutTests(unittest.TestCase):
                 ])
                 # Another client can return an older history snapshot.
                 first.update_history([{"id": "running-first", "preview": "任务一"}])
-                self.assertIn("running-second", first.history_row_ids)
-                self.assertIn("running-first", second.history_row_ids)
-                with patch.object(first.history_list, "delete", wraps=first.history_list.delete) as delete_rows:
-                    first.fit_history_titles()
-                    delete_rows.assert_not_called()
-                    app.CodexGLMWindow.running_spinner_index = (
-                        app.CodexGLMWindow.running_spinner_index + 1
-                    ) % len(app.CodexGLMWindow.running_spinner_frames)
-                    first.refresh_running_titles()
-                    first.fit_history_titles()
-                    self.assertLessEqual(delete_rows.call_count, 2)
+                self.assertIn("running-second", first.history_buttons)
+                self.assertIn("running-first", second.history_buttons)
+                history_button = first.history_buttons["running-first"]
+                app.CodexGLMWindow.running_spinner_index = (
+                    app.CodexGLMWindow.running_spinner_index + 1
+                ) % len(app.CodexGLMWindow.running_spinner_frames)
+                first.refresh_running_titles()
+                first.fit_history_titles()
+                self.assertIs(first.history_buttons["running-first"], history_button)
                 self.assertIsNot(first.client, second.client)
 
                 for timer in root.tk.call("after", "info"):
@@ -262,8 +262,7 @@ class DesktopLayoutTests(unittest.TestCase):
                 self.assertEqual(second.root.winfo_manager(), "grid")
                 instance_count = len(app.CodexGLMWindow.instances)
 
-                second.history_list.selection_set(second.history_row_ids.index("running-first"))
-                second.history_clicked(None)
+                second.history_buttons["running-first"].invoke()
                 root.update_idletasks()
                 self.assertEqual(first.root.winfo_manager(), "grid")
                 self.assertEqual(second.root.winfo_manager(), "")
@@ -272,8 +271,7 @@ class DesktopLayoutTests(unittest.TestCase):
                 self.assertEqual(second.client.thread_id, "running-second")
                 self.assertEqual(app.CodexGLMWindow.running_thread_ids, {"running-first", "running-second"})
 
-                first.history_list.selection_set(first.history_row_ids.index("running-second"))
-                first.history_clicked(None)
+                first.history_buttons["running-second"].invoke()
                 root.update_idletasks()
                 self.assertEqual(first.root.winfo_manager(), "")
                 self.assertEqual(second.root.winfo_manager(), "grid")

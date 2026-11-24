@@ -17,7 +17,7 @@ class UserQuestionProtocolTests(unittest.TestCase):
     def setUp(self):
         self.ui = SimpleNamespace(root=Mock(), busy=True, server_request=Mock(), close_user_questions=Mock())
         self.client = app.AppServerClient(self.ui)
-        self.client.response = Mock()
+        self.client.response = Mock(return_value=True)
 
     def test_native_multi_question_response_once(self):
         self.client._handle({"method": "item/tool/requestUserInput", "id": 701, "params": {"questions": QUESTIONS}})
@@ -54,6 +54,16 @@ class UserQuestionProtocolTests(unittest.TestCase):
         self.client.answer_user_questions(705, {})
         self.assertIsNotNone(self.client.watchdog)
 
+    def test_broken_pipe_keeps_answer_retryable_and_waiting(self):
+        self.client.request_user_questions(708, {"questions": QUESTIONS})
+        self.client.response.side_effect = [False, True]
+        answers = {"style": {"answers": ["简短直接"]}}
+        self.assertFalse(self.client.answer_user_questions(708, answers))
+        self.assertIsNone(self.client.watchdog)
+        self.assertTrue(self.client.answer_user_questions(708, answers))
+        self.assertFalse(self.client.answer_user_questions(708, answers))
+        self.assertEqual(self.client.response.call_count, 2)
+
     def test_invalid_and_foreign_requests_do_not_show_cards(self):
         self.client.request_user_questions(706, {"questions": [QUESTIONS[0], QUESTIONS[0]]}, True)
         self.assertFalse(self.client.response.call_args.args[1]["success"])
@@ -67,7 +77,7 @@ class UserQuestionCardTests(unittest.TestCase):
         root = app.tk.Tk()
         root.withdraw()
         try:
-            submit = Mock()
+            submit = Mock(return_value=True)
             card = app.UserQuestionCard(root, QUESTIONS, submit)
             card.submit()
             submit.assert_not_called()

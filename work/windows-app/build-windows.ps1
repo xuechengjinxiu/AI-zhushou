@@ -6,7 +6,7 @@ $ErrorActionPreference = "Stop"
 # Build a self-contained Windows x64 folder.
 # This script intentionally contains ASCII only for compatibility with
 # Windows PowerShell 5.1, which may misread UTF-8 files without a BOM.
-$AppName = "Codex GLM"
+$AppName = [string]::Concat([char]0x7B51, [char]0x624B)
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Venv = Join-Path $Root ".venv-build"
 $Vendor = Join-Path $Root "vendor"
@@ -168,12 +168,12 @@ try {
     Remove-Item -LiteralPath $VerifyDir.FullName -Recurse -Force
 }
 
-$Zip = Join-Path $Output "Codex-GLM-Windows-x64.zip"
+$Zip = Join-Path $Output "Zhushou-Windows-x64.zip"
 Compress-Archive -Path (Join-Path $Dist $AppName) -DestinationPath $Zip -Force
-$VersionedZip = Join-Path $Output "Zhushui-Windows-x64-v$AppVersion-build$AppBuild.zip"
+$VersionedZip = Join-Path $Output "Zhushou-Windows-x64-v$AppVersion-build$AppBuild.zip"
 Copy-Item -LiteralPath $Zip -Destination $VersionedZip -Force
 $Hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $VersionedZip).Hash.ToLower()
 Set-Content -LiteralPath "$VersionedZip.sha256" -Encoding ASCII -Value "$Hash  $([IO.Path]::GetFileName($VersionedZip))"
 Write-Host "Build complete: $Zip"
 Write-Host "Versioned release: $VersionedZip"
-Write-Host "Share the dist\$AppName folder or outputs\Codex-GLM-Windows-x64.zip."
+Write-Host "Share the dist\$AppName folder or outputs\Zhushou-Windows-x64.zip."

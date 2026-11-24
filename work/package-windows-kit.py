@@ -15,7 +15,9 @@ FILES = (
     "codex_glm_windows.py", "windows_launcher.py", "ui_checks.py",
     "CodexGLM.spec", "build-windows.ps1", "build-windows.cmd",
     "README-Windows.md", "README-USER.txt", "LICENSE-CODEX.txt", ".gitignore",
-    "tests/test_packaging.py", "tests/test_ui.py",
+    "tests/test_packaging.py", "tests/test_processing_time.py",
+    "tests/test_questions.py", "tests/test_ui.py",
+    "tests/test_history_lifecycle.py",
 )
 
 
@@ -34,10 +36,10 @@ def main():
     payload["build-windows.cmd"] = (
         '@echo off\r\ncd /d "%~dp0"\r\ncall "%~dp0work\\windows-app\\build-windows.cmd"\r\n'
     ).encode("ascii")
-    payload["开始打包.txt"] = f"""筑水帮手 Windows v{version} · build{build} 一键构建包
+    payload["开始打包.txt"] = f"""筑手 Windows v{version} · build{build} 一键构建包
 
 这是源码构建包，里面还没有可直接运行的 Windows EXE。
-已在 Mac 上通过 21 项源码/界面测试；Windows EXE 验证需要在 Windows 完成。
+包内包含 Windows 客户端源码、构建脚本和完整测试；Windows EXE 验证需要在 Windows 完成。
 
 在一台 Windows 10/11 x64 电脑上：
 1. 安装 Python.org 的 Python 3.11、3.12 或 3.13（64 位，保留 Tcl/Tk）。
@@ -45,12 +47,12 @@ def main():
 3. 包内已经附带固定版本的官方 Windows Codex 运行组件并校验 SHA-256，
    不再从 GitHub 下载。脚本仍会从 Python 包源安装 PyInstaller 和 Pillow，然后打包并启动 EXE 自检。
 4. 成功后，将以下运行包发给同事：
-   work\\windows-app\\outputs\\Zhushui-Windows-x64-v{version}-build{build}.zip
-   同事完整解压，双击 Codex GLM.exe；无需另外安装 Python 或 Codex CLI。
+   work\\windows-app\\outputs\\Zhushou-Windows-x64-v{version}-build{build}.zip
+   同事完整解压，双击 筑手.exe；无需另外安装 Python 或 Codex CLI。
 5. 每人首次启动填写自己的 API 站点和 Key。
 
 也可使用 GitHub Actions：将 .github 和 work 两个目录按原结构提交到自己的仓库，
-在 Actions 页面运行 Build Codex GLM for Windows，下载成功构建的 artifact。
+在 Actions 页面运行 Build Zhushou for Windows，下载成功构建的 artifact。
 
 改动说明：work\\windows-app\\README-Windows.md
 同事使用说明：work\\windows-app\\README-USER.txt
@@ -63,12 +65,12 @@ def main():
         "artifact_type": "source-build-kit",
         "version": version, "build": build,
         "target": "Windows 10/11 x64",
-        "validation": {"source_tests_on_macos": 21, "windows_exe_self_test": "pending Windows build"},
+        "validation": {"source_tests": "included in tests/", "windows_exe_self_test": "pending Windows build"},
         "files": {**{name: hashlib.sha256(data).hexdigest() for name, data in sorted(payload.items())},
                   runtime_archive_name: runtime_hash},
     }, ensure_ascii=False, indent=2).encode("utf-8")
     OUTPUT.mkdir(exist_ok=True)
-    archive = OUTPUT / f"筑水帮手-Windows-一键构建包-v{version}-build{build}.zip"
+    archive = OUTPUT / f"筑手-Windows-一键构建包-v{version}-build{build}.zip"
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
         for name, data in sorted(payload.items()):
             bundle.writestr(name, data)
@@ -81,7 +83,7 @@ def main():
         assert hashlib.sha256(bundle.read(runtime_archive_name)).hexdigest() == runtime_hash
     checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
     archive.with_suffix(".zip.sha256").write_text(f"{checksum}  {archive.name}\n", encoding="utf-8")
-    (OUTPUT / "Codex-GLM-Windows-build-kit.zip").write_bytes(archive.read_bytes())
+    (OUTPUT / "Zhushou-Windows-build-kit.zip").write_bytes(archive.read_bytes())
     print(archive)
     print(f"{len(payload) + 1} files; SHA256 {checksum}")
 

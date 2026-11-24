@@ -6,6 +6,7 @@ private final class Recorder: AppServerClientDelegate {
     var connections: [String] = []
     var events: [String] = []
     var text = ""
+    var streamEvents: [String] = []
     var requests: [(String, JSON)] = []
     func appServerDidStart() {}
     func appServerDidStop(_ reason: String) {}
@@ -16,8 +17,11 @@ private final class Recorder: AppServerClientDelegate {
     func appServerDidBeginTurn() {}
     func appServerDidCompleteTurn(_ status: String) { completions.append(status) }
     func appServerDidUpdateConnection(_ message: String) { connections.append(message) }
-    func appServerDidReceiveAgentDelta(_ delta: String) { text += delta }
-    func appServerDidReceiveReasoningSummary(_ delta: String) {}
+    func appServerDidReceiveAgentDelta(_ delta: String) {
+        text += delta
+        streamEvents.append("agent:\(delta)")
+    }
+    func appServerDidReceiveReasoningSummary(_ delta: String) { streamEvents.append("reasoning:\(delta)") }
     func appServerDidReceiveActivity(_ title: String, detail: String?, isError: Bool) { events.append(title) }
     func appServerDidUpdateCommand(itemID: String, command: String, output: String, completed: Bool) {}
     func appServerDidGenerateImage(_ url: URL) {}
@@ -83,6 +87,19 @@ func runConnectionTests() {
         drain()
         precondition(r.connections == ["重新连接 1/5", "执行中", "重新连接 1/5"])
         precondition(c.testState.retries == 1 && r.events.contains("连接已恢复"))
+    }
+    check("streaming deltas are batched in order and flushed before completion") { c, r in
+        c.testBegin()
+        c.testNotify("item/agentMessage/delta", ["threadId": "thread-a", "turnId": "turn-a", "delta": "先"])
+        c.testNotify("item/agentMessage/delta", ["threadId": "thread-a", "turnId": "turn-a", "delta": "回答"])
+        c.testNotify("item/reasoning/summaryTextDelta", ["threadId": "thread-a", "turnId": "turn-a", "delta": "摘要"])
+        c.testNotify("item/agentMessage/delta", ["threadId": "thread-a", "turnId": "turn-a", "delta": "完成"])
+        precondition(r.streamEvents.isEmpty)
+        c.testNotify("turn/completed", ["threadId": "thread-a", "turn": ["id": "turn-a", "status": "completed"]])
+        drain()
+        precondition(r.text == "先回答完成")
+        precondition(r.streamEvents == ["agent:先回答", "reasoning:摘要", "agent:完成"])
+        precondition(r.completions == ["completed"])
     }
     check("turn/start RPC failure cannot leave busy state") { c, r in
         c.testBegin(nil)
@@ -283,6 +300,29 @@ func runConnectionTests() {
     window.testSidebarSelectionAndActivitySizing()
     drain()
     print("PASS selected history highlight, stable activity height and compact welcome")
+    precondition(processingTimeText(0) == "已处理 0秒")
+    precondition(processingTimeText(65.9) == "已处理 1分钟 5秒")
+    precondition(processingTimeText(3600) == "已处理 1小时 0分钟 0秒")
+    precondition(processingTimeText(.nan) == "已处理 0秒")
+    precondition(processingDuration(from: ["durationMs": 1250]) == 1.25)
+    precondition(processingDuration(from: ["startedAt": 100, "completedAt": 165]) == 65)
+    precondition(processingDuration(from: ["durationMs": NSNull()]) == nil)
+    window.testProcessingTimeUI()
+    print("PASS processing time updates, completes once, restores from history and clears on reset")
+    let spacedAssistantBubble = MessageBubble(role: "Agent", text: "\n\n改配置，然后查任务状态\n\n")
+    precondition(spacedAssistantBubble.label.stringValue == "改配置，然后查任务状态")
+    let streamedAssistantBubble = MessageBubble(role: "Agent", text: "\n\n")
+    streamedAssistantBubble.testAppendAssistantDelta("\n\n流式回答")
+    streamedAssistantBubble.testAppendAssistantDelta("完成\n\n")
+    streamedAssistantBubble.testFinishAssistantText()
+    precondition(streamedAssistantBubble.label.stringValue == "流式回答完成")
+    precondition(streamedAssistantBubble.fittingSize.height < 50)
+    print("PASS assistant bubbles trim blank lines at their edges")
+    window.testAppendTranscriptMessages(130)
+    precondition(window.testVisibleTranscriptCount == 120 && window.testDeferredTranscriptCount == 10)
+    window.testLoadOlderTranscript()
+    precondition(window.testVisibleTranscriptCount == 130 && window.testDeferredTranscriptCount == 0)
+    print("PASS live transcript stays bounded and older messages can be loaded")
     let reasoningCard = ReasoningSummaryView(text: "点击整块卡片都能展开");
     reasoningCard.frame = NSRect(x: 10, y: 10, width: 400, height: 80)
     let hitTestHost = NSView(frame: NSRect(x: 0, y: 0, width: 500, height: 120))
@@ -319,7 +359,7 @@ func runConnectionTests() {
     precondition(inputs.contains { $0["type"] as? String == "mention" && $0["path"] as? String == temporary.path })
     precondition(inputs.contains { ($0["text"] as? String)?.contains("附件正文") == true })
     let attachmentContext = inputs.compactMap { $0["text"] as? String }
-        .first { $0.contains("[筑水帮手附件上下文]") }
+        .first { $0.contains("[筑手附件上下文]") }
     precondition(attachmentContext?.contains(drawing.path) == true)
     precondition(attachmentContext?.contains("不要回答“没有收到附件”") == true)
     print("PASS image, audio, DWG, text and folder attachment mapping with visible path context")

@@ -125,7 +125,7 @@ class CodePilotDesktop:
         if role == "user":
             self.chat.insert("end", "你\n", "user_name")
         elif role == "assistant":
-            self.chat.insert("end", "GLM Agent\n", "assistant_name")
+            self.chat.insert("end", "Agent\n", "assistant_name")
         else:
             self.chat.insert("end", "CodePilot\n", "system")
         self.chat.insert("end", content + "\n\n", "body")
@@ -134,7 +134,7 @@ class CodePilotDesktop:
 
     def start_stream(self) -> None:
         self.chat.configure(state="normal")
-        self.chat.insert("end", "GLM Agent\n", "assistant_name")
+        self.chat.insert("end", "Agent\n", "assistant_name")
         self.chat.configure(state="disabled")
         self.stream_started = True
         self.stream_segment_open = True

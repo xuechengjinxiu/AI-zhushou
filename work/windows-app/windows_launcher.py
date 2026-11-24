@@ -103,6 +103,7 @@ def self_test() -> dict[str, object]:
             window.client.thread_id = "packaging-self-test"
             window.client.active_turn_id = "packaging-self-test-turn"
             window.client.process = SimpleNamespace(poll=lambda: None)
+            window.client.initialized = True
             window.client.steer_turn = lambda inputs: requests.append(("steer", inputs))
             window.client.send_turn = lambda inputs: requests.append(("send", inputs))
             window.busy = True
@@ -125,6 +126,8 @@ def self_test() -> dict[str, object]:
                 raise RuntimeError("An idle pending message must start a new turn.")
             window.turn_completed("completed")
             window.clear_pending_direction()
+            del window.client.send_turn
+            del window.client.steer_turn
             from ui_checks import run_ui_checks
             run_ui_checks(window)
         finally:
@@ -151,7 +154,9 @@ def self_test() -> dict[str, object]:
                    "long input scrolling with hidden scrollbar", "running marquee", "attachment layout",
                    "mac-style content scrollbars", "persistent reasoning folding", "history truncation",
                    "full-card reasoning click", "expandable command and output details",
-                   "adjustable side panes", "image preview and Escape"],
+                   "adjustable side panes", "image preview and Escape", "edit and resend latest message",
+                   "folder-grouped history and deletion", "extra-high reasoning effort",
+                   "consecutive question cards, reply retry and pending navigation"],
         "app_server": version.stdout.strip(),
     }
 
@@ -179,7 +184,7 @@ def main(argv: list[str] | None = None) -> int:
         report.parent.mkdir(parents=True, exist_ok=True)
         report.write_text(json.dumps({"ok": False, "error": detail}, indent=2), encoding="utf-8")
         if not args.self_test:
-            raise RuntimeError(f"Codex GLM could not start. Diagnostic report: {report}")
+            raise RuntimeError(f"Zhushou could not start. Diagnostic report: {report}")
         return 1
 
 

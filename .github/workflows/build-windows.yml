@@ -1,4 +1,4 @@
-name: Build Codex GLM for Windows
+name: Build Zhushou for Windows
 
 on:
   workflow_dispatch:
@@ -36,10 +36,10 @@ jobs:
       - name: Upload Windows package
         uses: actions/upload-artifact@v4
         with:
-          name: Codex-GLM-Windows-x64
+          name: Zhushou-Windows-x64
           path: |
-            work/windows-app/outputs/Zhushui-Windows-x64-*.zip
-            work/windows-app/outputs/Zhushui-Windows-x64-*.sha256
+            work/windows-app/outputs/Zhushou-Windows-x64-*.zip
+            work/windows-app/outputs/Zhushou-Windows-x64-*.sha256
 
       - name: Upload runtime diagnostics
         if: always()

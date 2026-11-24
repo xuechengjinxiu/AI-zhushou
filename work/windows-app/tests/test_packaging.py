@@ -67,7 +67,7 @@ class PackagingRegressionTests(unittest.TestCase):
         launcher = (ROOT / "build-windows.cmd").read_text(encoding="ascii")
         self.assertIn("-ExecutionPolicy Bypass", launcher)
         self.assertIn("build-windows.ps1", launcher)
-        self.assertIn("Codex-GLM-Windows-x64.zip", launcher)
+        self.assertIn("Zhushou-Windows-x64.zip", launcher)
 
     def test_parallel_tasks_have_independent_windows_and_running_markers(self) -> None:
         app = (ROOT / "codex_glm_windows.py").read_text(encoding="utf-8")
@@ -81,7 +81,6 @@ class PackagingRegressionTests(unittest.TestCase):
         self.assertIn('running_thread_ids: set[str] = set()', app)
         self.assertIn('if len(self.running_thread_ids) >= 3:', app)
         self.assertIn('running_spinner_frames = ("◴", "◷", "◶", "◵")', app)
-        self.assertIn('running = self.running_spinner_frames[self.running_spinner_index]', app)
         self.assertIn('self.panes = tk.PanedWindow(', app)
         self.assertIn('sashcursor="sb_h_double_arrow"', app)
         self.assertIn('self.panes.sash_place(0, 250, 0)', app)
@@ -148,7 +147,7 @@ class PackagingRegressionTests(unittest.TestCase):
         self.assertEqual(inputs[2]["type"], "localAudio")
         self.assertEqual(inputs[3], {"type": "mention", "name": "设计 文件.dwg", "path": str(root / "设计 文件.dwg")})
         self.assertEqual(inputs[4]["type"], "mention")
-        context = next(item["text"] for item in inputs if item.get("type") == "text" and "[筑水帮手附件上下文]" in item.get("text", ""))
+        context = next(item["text"] for item in inputs if item.get("type") == "text" and "[筑手附件上下文]" in item.get("text", ""))
         self.assertIn(str(root / "设计 文件.dwg"), context)
         self.assertIn("不要回答‘没有收到附件’", context)
 
@@ -184,7 +183,6 @@ class PackagingRegressionTests(unittest.TestCase):
         checks = (ROOT / "ui_checks.py").read_text(encoding="utf-8")
         self.assertIn('if sys.platform == "win32":\n            root.update()', checks)
         app = (ROOT / "codex_glm_windows.py").read_text(encoding="utf-8")
-        self.assertIn('if width < 20:\n            width = 188', app)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,25 @@ import UniformTypeIdentifiers
 
 typealias JSON = [String: Any]
 
+func processingTimeText(_ duration: TimeInterval) -> String {
+    let seconds = Int(min(315_576_000, max(0, duration.isFinite ? duration : 0)))
+    let hours = seconds / 3600, minutes = seconds % 3600 / 60
+    return "已处理 " + (hours > 0 ? "\(hours)小时 " : "")
+        + (hours > 0 || minutes > 0 ? "\(minutes)分钟 " : "") + "\(seconds % 60)秒"
+}
+
+func processingDuration(from turn: JSON) -> TimeInterval? {
+    if let milliseconds = turn["durationMs"] as? NSNumber,
+       milliseconds.doubleValue.isFinite, milliseconds.doubleValue >= 0 {
+        return milliseconds.doubleValue / 1000
+    }
+    if let start = turn["startedAt"] as? NSNumber, let end = turn["completedAt"] as? NSNumber,
+       start.doubleValue.isFinite, end.doubleValue.isFinite, end.doubleValue >= start.doubleValue {
+        return end.doubleValue - start.doubleValue
+    }
+    return nil
+}
+
 private func canonicalHistoryWorkspace(_ path: String?) -> String {
     let general = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("CodexGLM/GeneralWorkspace").standardizedFileURL.path
@@ -24,7 +43,7 @@ private let availableModels: [(id: String, title: String)] = [
 ]
 
 private let defaultAPIOrigin = "https://toapis.cn"
-private let reasoningEffortOptions: [(id: String, title: String)] = [("low", "低"), ("medium", "中"), ("high", "高")]
+private let reasoningEffortOptions: [(id: String, title: String)] = [("low", "低"), ("medium", "中"), ("high", "高"), ("xhigh", "极高")]
 private let defaultReasoningEffort = "medium"
 
 private func normalizedAPIOrigin(_ rawValue: String) -> String? {
@@ -58,9 +77,36 @@ private enum ExecutionMode: String {
 
 private enum HistoryDisplayEntry {
     case message(role: String, text: String)
+    case activity(title: String, detail: String?, error: Bool, expandable: Bool)
     case reasoning(String)
     case viewedImage(URL)
     case userImage(URL)
+    case duration(TimeInterval)
+}
+
+private final class TurnDurationView: NSView {
+    let duration: TimeInterval
+    init(duration: TimeInterval) {
+        self.duration = duration
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        let label = RoundedLabel(processingTimeText(duration), color: .secondaryLabelColor, size: 12)
+        let separator = NSBox()
+        separator.boxType = .separator
+        separator.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        addSubview(separator)
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 32),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor),
+            label.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor),
+            separator.leadingAnchor.constraint(equalTo: leadingAnchor),
+            separator.trailingAnchor.constraint(equalTo: trailingAnchor),
+            separator.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -1)
+        ])
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
 private struct PendingDirection {
@@ -575,7 +621,7 @@ private let userQuestionInstructions = "当缺少会显著影响结果的信息�
 private let desktopAgentInstructions = userQuestionInstructions + "\n" + """
 当用户要求生成、绘制或创作图片时，调用 generate_image 工具。工具会将成品保存到当前工作区并返回绝对路径。不要用代码或 SVG 替代用户明确要求的图片生成。
 用户可以通过附件发送本地文件或文件夹。图片和音频会作为专用输入提供；其他附件会以 mention 提供名称和绝对路径。需要了解附件内容时，主动使用可用文件或命令工具读取该路径，路径可能包含空格或中文。对于 PDF、Office、CAD、视频、压缩包等格式，先检查文件类型并尝试本机可用解析工具；没有解析能力时明确说明具体限制，不要只根据文件名猜测内容，也不要声称没有收到附件。
-当用户消息包含“[筑水帮手附件上下文]”时，表示桌面端已经确认其中列出的本地路径存在且可读。必须先使用文件或命令工具检查这些绝对路径，再判断格式解析能力；不得在未检查路径前声称没有收到文件或要求用户重新上传。
+当用户消息包含“[筑手附件上下文]”时，表示桌面端已经确认其中列出的本地路径存在且可读。必须先使用文件或命令工具检查这些绝对路径，再判断格式解析能力；不得在未检查路径前声称没有收到文件或要求用户重新上传。
 
 """
 private let userQuestionTool: JSON = [
@@ -606,6 +652,16 @@ private func validUserQuestions(_ params: JSON) -> [JSON]? {
 }
 
 final class AppServerClient {
+    private enum StreamDeltaKind {
+        case agent
+        case reasoning
+    }
+
+    private struct StreamDeltaBatch {
+        let kind: StreamDeltaKind
+        var chunks: [String]
+    }
+
     weak var delegate: AppServerClientDelegate?
 
     private let sendQueue = DispatchQueue(label: "cn.codexglm.app-server-send")
@@ -614,6 +670,9 @@ final class AppServerClient {
     private var input: Pipe?
     private var output: Pipe?
     private var buffer = Data()
+    private var pendingStreamDeltas: [StreamDeltaBatch] = []
+    private var streamDeltaFlushWork: DispatchWorkItem?
+    private let streamDeltaFlushInterval: TimeInterval = 0.05
     private var nextID = 1
     private var initializeID: Int?
     private var threadStartID: Int?
@@ -636,6 +695,7 @@ final class AppServerClient {
     private var lastCompletedTurnID: String?
     private var turnStartID: Int?
     private var turnInProgress = false
+    private(set) var completedTurnDuration: TimeInterval?
     private var retryCount = 0
     private let maximumRetries = 5
     private let agentWatchdogSeconds: TimeInterval = 300
@@ -656,6 +716,7 @@ final class AppServerClient {
     #if CONNECTION_TESTS
     var testResponses: [JSON] = []
     var testReady = false
+    var testDeliverServerRequestsSynchronously = false
     var testRequests: [(method: String, params: JSON)] = []
     #endif
     var canSendTurn: Bool {
@@ -727,7 +788,7 @@ final class AppServerClient {
             initializeID = sendRequest(method: "initialize", params: [
                 "clientInfo": [
                     "name": "codex_glm_desktop",
-                    "title": "筑水帮手",
+                    "title": "筑手",
                     "version": "0.3.2"
                 ],
                 "capabilities": ["experimentalApi": true]
@@ -738,6 +799,7 @@ final class AppServerClient {
     }
 
     func stop() {
+        flushStreamDeltas()
         cancelWatchdog()
         cancelThreadMutationWatchdog()
         turnInProgress = false
@@ -762,12 +824,12 @@ final class AppServerClient {
         buffer.removeAll()
         if let completion = threadRollbackCompletion {
             threadRollbackCompletion = nil
-            completion(.failure(NSError(domain: "筑水帮手", code: -1,
+            completion(.failure(NSError(domain: "筑手", code: -1,
                                         userInfo: [NSLocalizedDescriptionKey: "连接已停止，无法重新提交"])))
         }
         if let completion = threadRevertCompletion {
             threadRevertCompletion = nil
-            completion(.failure(NSError(domain: "筑水帮手", code: -1,
+            completion(.failure(NSError(domain: "筑手", code: -1,
                                         userInfo: [NSLocalizedDescriptionKey: "连接已停止，无法重新提交"])))
         }
         threadRollbackID = nil
@@ -795,6 +857,7 @@ final class AppServerClient {
         guard !turnInProgress else { return }
         self.model = model
         turnInProgress = true
+        completedTurnDuration = nil
         retryCount = 0
         stopStatus = nil
         activeTurnID = nil
@@ -821,7 +884,7 @@ final class AppServerClient {
         #endif
         guard let threadID, isConnected, !turnInProgress,
               threadRollbackID == nil, threadRevertID == nil else {
-            completion(.failure(NSError(domain: "筑水帮手", code: -2,
+            completion(.failure(NSError(domain: "筑手", code: -2,
                                         userInfo: [NSLocalizedDescriptionKey: "当前会话暂时不能重新提交"])))
             return
         }
@@ -851,7 +914,7 @@ final class AppServerClient {
             let completion = self.threadRollbackCompletion ?? self.threadRevertCompletion
             self.threadRollbackCompletion = nil
             self.threadRevertCompletion = nil
-            completion?(.failure(NSError(domain: "筑水帮手", code: -5,
+            completion?(.failure(NSError(domain: "筑手", code: -5,
                                          userInfo: [NSLocalizedDescriptionKey: "重新提交请求超时，连接没有响应。请检查 API 配置后重试。"])))
         }
         threadMutationWatchdog = work
@@ -971,6 +1034,7 @@ final class AppServerClient {
 
     private func finishTurn(_ status: String, message: String? = nil) {
         guard turnInProgress else { return }
+        flushStreamDeltas()
         if let activeTurnID {
             closedTurnIDs.insert(activeTurnID)
             if status != "interrupted" {
@@ -1040,15 +1104,19 @@ final class AppServerClient {
         sendResponse(id: requestID, result: result)
     }
 
-    func respondToUserInput(_ requestID: Any, answers: JSON) {
+    @discardableResult
+    func respondToUserInput(_ requestID: Any, answers: JSON) -> Bool {
         let key = stringValue(requestID) ?? ""
-        guard let dynamic = pendingUserQuestions.removeValue(forKey: key) else { return }
+        guard let dynamic = pendingUserQuestions[key] else { return false }
+        let queued: Bool
         if dynamic {
             let text = prettyJSON(["answers": answers])
-            sendResponse(id: requestID, result: ["success": true, "contentItems": [["type": "inputText", "text": text]]])
+            queued = sendResponse(id: requestID, result: ["success": true, "contentItems": [["type": "inputText", "text": text]]])
         } else {
-            sendResponse(id: requestID, result: ["answers": answers])
+            queued = sendResponse(id: requestID, result: ["answers": answers])
         }
+        if queued { pendingUserQuestions.removeValue(forKey: key) }
+        return queued
     }
 
     private func requestUserQuestions(id: Any, params: JSON, dynamic: Bool) {
@@ -1110,24 +1178,25 @@ final class AppServerClient {
         sendRaw(["method": method, "params": params])
     }
 
-    private func sendResponse(id: Any, result: JSON) {
+    @discardableResult
+    private func sendResponse(id: Any, result: JSON) -> Bool {
+        let message: JSON = ["id": id, "result": result]
         #if CONNECTION_TESTS
-        testResponses.append(["id": id, "result": result])
+        testResponses.append(message)
+        #else
+        guard sendRaw(message) else { return false }
         #endif
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            if self.pendingServerRequests.remove(stringValue(id) ?? "") != nil {
-                self.updateModelWatchdog()
-            }
+        if pendingServerRequests.remove(stringValue(id) ?? "") != nil {
+            updateModelWatchdog()
         }
-        sendRaw(["id": id, "result": result])
+        return true
     }
 
-    private func sendRaw(_ message: JSON) {
-        guard let data = try? JSONSerialization.data(withJSONObject: message) else { return }
+    @discardableResult
+    private func sendRaw(_ message: JSON) -> Bool {
+        guard let input, let data = try? JSONSerialization.data(withJSONObject: message) else { return false }
         var line = data
         line.append(10)
-        guard let input else { return }
         sendQueue.async { [weak self] in
             do { try input.fileHandleForWriting.write(contentsOf: line) } catch {
                 DispatchQueue.main.async { [weak self] in
@@ -1142,6 +1211,7 @@ final class AppServerClient {
                 }
             }
         }
+        return true
     }
 
     private func consume(_ data: Data) {
@@ -1204,7 +1274,7 @@ final class AppServerClient {
                 threadRollbackID = nil
                 let completion = threadRollbackCompletion
                 threadRollbackCompletion = nil
-                completion?(.failure(NSError(domain: "筑水帮手", code: -3,
+                completion?(.failure(NSError(domain: "筑手", code: -3,
                                              userInfo: [NSLocalizedDescriptionKey: messageText])))
             } else if let idNumber = (id as? NSNumber)?.intValue, idNumber == threadRevertID {
                 if messageText.localizedCaseInsensitiveContains("thread/revert only supports paginated threads") {
@@ -1224,7 +1294,7 @@ final class AppServerClient {
                 let completion = threadRevertCompletion
                 threadRevertCompletion = nil
                 threadRollbackCompletion = nil
-                completion?(.failure(NSError(domain: "筑水帮手", code: -3,
+                completion?(.failure(NSError(domain: "筑手", code: -3,
                                              userInfo: [NSLocalizedDescriptionKey: messageText])))
             } else if let idNumber = (id as? NSNumber)?.intValue, idNumber == threadReadID {
                 threadReadID = nil
@@ -1340,7 +1410,7 @@ final class AppServerClient {
                     lastCompletedTurnID = (thread["turns"] as? [JSON])?.last.flatMap { stringValue($0["id"]) }
                     completion?(.success(thread))
                 } else {
-                    completion?(.failure(NSError(domain: "筑水帮手", code: -4,
+                    completion?(.failure(NSError(domain: "筑手", code: -4,
                                                  userInfo: [NSLocalizedDescriptionKey: "重新提交后没有返回会话历史"])))
                 }
             } else if idNumber == threadDeleteID {
@@ -1488,6 +1558,7 @@ final class AppServerClient {
             if let delta = params["delta"] as? String { emitReasoning(delta) }
         case "turn/completed":
             let turn = params["turn"] as? JSON
+            completedTurnDuration = turn.flatMap { processingDuration(from: $0) }
             let error = turn?["error"] as? JSON
             let status = stopStatus ?? stringValue(turn?["status"]) ?? "completed"
             finishTurn(status, message: error.map(errorDetail))
@@ -1623,10 +1694,54 @@ final class AppServerClient {
     private func emitBeginTurn() { DispatchQueue.main.async { [weak self] in self?.delegate?.appServerDidBeginTurn() } }
     private func emitComplete(_ status: String) { DispatchQueue.main.async { [weak self] in self?.delegate?.appServerDidCompleteTurn(status) } }
     private func emitConnection(_ message: String) { DispatchQueue.main.async { [weak self] in self?.delegate?.appServerDidUpdateConnection(message) } }
-    private func emitAgentDelta(_ delta: String) { DispatchQueue.main.async { [weak self] in self?.delegate?.appServerDidReceiveAgentDelta(delta) } }
-    private func emitReasoning(_ delta: String) { DispatchQueue.main.async { [weak self] in self?.delegate?.appServerDidReceiveReasoningSummary(delta) } }
+    private func emitAgentDelta(_ delta: String) { enqueueStreamDelta(delta, kind: .agent) }
+    private func emitReasoning(_ delta: String) { enqueueStreamDelta(delta, kind: .reasoning) }
+
+    private func enqueueStreamDelta(_ delta: String, kind: StreamDeltaKind) {
+        guard !delta.isEmpty else { return }
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.enqueueStreamDelta(delta, kind: kind) }
+            return
+        }
+        if let lastIndex = pendingStreamDeltas.indices.last,
+           pendingStreamDeltas[lastIndex].kind == kind {
+            pendingStreamDeltas[lastIndex].chunks.append(delta)
+        } else {
+            pendingStreamDeltas.append(StreamDeltaBatch(kind: kind, chunks: [delta]))
+        }
+        guard streamDeltaFlushWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in self?.flushStreamDeltas() }
+        streamDeltaFlushWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + streamDeltaFlushInterval, execute: work)
+    }
+
+    private func flushStreamDeltas() {
+        streamDeltaFlushWork?.cancel()
+        streamDeltaFlushWork = nil
+        let batches = pendingStreamDeltas
+        pendingStreamDeltas.removeAll(keepingCapacity: true)
+        for batch in batches {
+            let text = batch.chunks.joined()
+            switch batch.kind {
+            case .agent:
+                delegate?.appServerDidReceiveAgentDelta(text)
+            case .reasoning:
+                delegate?.appServerDidReceiveReasoningSummary(text)
+            }
+        }
+    }
     private func emitGeneratedImage(_ url: URL) { DispatchQueue.main.async { [weak self] in self?.delegate?.appServerDidGenerateImage(url) } }
-    private func emitServerRequest(id: Any, method: String, params: JSON) { DispatchQueue.main.async { [weak self] in self?.delegate?.appServerDidReceiveServerRequest(id: id, method: method, params: params) } }
+    private func emitServerRequest(id: Any, method: String, params: JSON) {
+        #if CONNECTION_TESTS
+        if testDeliverServerRequestsSynchronously {
+            delegate?.appServerDidReceiveServerRequest(id: id, method: method, params: params)
+            return
+        }
+        #endif
+        DispatchQueue.main.async { [weak self] in
+            self?.delegate?.appServerDidReceiveServerRequest(id: id, method: method, params: params)
+        }
+    }
     private func emitStop(_ reason: String) { DispatchQueue.main.async { [weak self] in self?.delegate?.appServerDidStop(reason) } }
 
     #if CONNECTION_TESTS
@@ -1693,6 +1808,7 @@ final class RoundedLabel: NSTextField {
 }
 
 final class MessageBubble: NSBox {
+    let role: String
     let label: NSTextField
     var onRetry: ((String) -> Void)?
     private let editButton = NSButton()
@@ -1702,9 +1818,13 @@ final class MessageBubble: NSBox {
     private let cancelButton = NSButton(title: "取消", target: nil, action: nil)
     private var retryEnabled = false
     private var tracking: NSTrackingArea?
+    private var assistantHasVisibleText: Bool
 
     init(role: String, text: String) {
-        label = RoundedLabel(text, color: role == "你" ? .white : .labelColor, size: 14)
+        self.role = role
+        let displayText = role == "Agent" ? text.trimmingCharacters(in: .whitespacesAndNewlines) : text
+        label = RoundedLabel(displayText, color: role == "你" ? .white : .labelColor, size: 14)
+        assistantHasVisibleText = role == "Agent" && !displayText.isEmpty
         super.init(frame: .zero)
         titlePosition = .noTitle
         boxType = .custom
@@ -1794,6 +1914,22 @@ final class MessageBubble: NSBox {
         translatesAutoresizingMaskIntoConstraints = false
     }
 
+    func appendAssistantText(_ delta: String) {
+        guard role == "Agent", !delta.isEmpty else { return }
+        let visibleDelta = assistantHasVisibleText
+            ? delta
+            : String(delta.drop(while: \.isWhitespace))
+        guard !visibleDelta.isEmpty else { return }
+        assistantHasVisibleText = true
+        label.stringValue.append(contentsOf: visibleDelta)
+    }
+
+    func finishAssistantText() {
+        guard role == "Agent" else { return }
+        label.stringValue = label.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        assistantHasVisibleText = !label.stringValue.isEmpty
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let tracking { removeTrackingArea(tracking) }
@@ -1853,6 +1989,8 @@ final class MessageBubble: NSBox {
     var testIsEditing: Bool { !editorContainer.isHidden }
     var testIsRetryPending: Bool { !retryButton.isEnabled }
     func testBeginEditing() { beginEditing() }
+    func testAppendAssistantDelta(_ delta: String) { appendAssistantText(delta) }
+    func testFinishAssistantText() { finishAssistantText() }
     #endif
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -1860,6 +1998,9 @@ final class MessageBubble: NSBox {
 
 final class ActivityRow: NSBox {
     let imageURL: URL?
+    private let historyTitle: String
+    private let historyError: Bool
+    private let historyExpandable: Bool
     var onViewImage: ((URL) -> Void)?
     private let titleLabel: NSTextField
     private let detailLabel: NSTextField?
@@ -1873,6 +2014,9 @@ final class ActivityRow: NSBox {
 
     init(title: String, detail: String?, error: Bool, expandable: Bool = false, imageURL: URL? = nil) {
         self.imageURL = imageURL
+        historyTitle = title
+        historyError = error
+        historyExpandable = expandable
         let detail = imageURL == nil ? detail : nil
         hasExpandableDetail = expandable && detail != nil
         plainTitle = (error ? "× " : "✓ ") + title
@@ -1983,6 +2127,14 @@ final class ActivityRow: NSBox {
         translatesAutoresizingMaskIntoConstraints = false
     }
 
+    fileprivate var historyEntry: HistoryDisplayEntry {
+        if let imageURL { return .viewedImage(imageURL) }
+        return .activity(title: historyTitle,
+                         detail: fullDetail,
+                         error: historyError,
+                         expandable: historyExpandable)
+    }
+
     @objc private func viewImage() {
         if let imageURL { onViewImage?(imageURL) }
     }
@@ -2085,6 +2237,7 @@ final class ReasoningSummaryView: NSBox {
     private let detailLabel = RoundedLabel("", color: .secondaryLabelColor, size: 12)
     private var summaryText = ""
     private var isExpanded = false
+    var fullText: String { summaryText }
 
     init(text: String) {
         super.init(frame: .zero)
@@ -2374,10 +2527,12 @@ final class ProjectHistoryHeader: NSBox {
 
 final class GeneratedImageView: NSBox {
     var onViewImage: ((URL) -> Void)?
-    private let fileURL: URL
+    fileprivate let fileURL: URL
+    let isUserImage: Bool
 
-    init(fileURL: URL) {
+    init(fileURL: URL, isUserImage: Bool = false) {
         self.fileURL = fileURL
+        self.isUserImage = isUserImage
         super.init(frame: .zero)
         titlePosition = .noTitle
         boxType = .custom
@@ -2580,7 +2735,8 @@ private final class UserQuestionCard: NSBox {
     private let sendButton = NSButton(title: "发送", target: nil, action: nil)
     private let skipButton = NSButton(title: "跳过", target: nil, action: nil)
     private let stateLabel = NSTextField(labelWithString: "问题 · 等待你的回答")
-    var onSubmit: ((JSON, String) -> Void)?
+    var onSubmit: ((JSON, String) -> Bool)?
+    var isPending: Bool { onSubmit != nil }
 
     init(questions: [JSON]) {
         self.questions = questions
@@ -2625,6 +2781,8 @@ private final class UserQuestionCard: NSBox {
             optionGroups.append(buttons)
             let field: NSTextField = question["isSecret"] as? Bool == true ? NSSecureTextField() : NSTextField()
             field.placeholderString = "或自行填写回复"
+            field.target = self
+            field.action = #selector(submitAnswers)
             stack.addArrangedSubview(field)
             field.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             fields.append(field)
@@ -2646,7 +2804,7 @@ private final class UserQuestionCard: NSBox {
     @objc private func submitAnswers() { submit(skip: false) }
     @objc private func skipAnswers() { submit(skip: true) }
     private func submit(skip: Bool) {
-        guard onSubmit != nil else { return }
+        guard let onSubmit else { return }
         var answers: JSON = [:]
         var summary: [String] = []
         for (index, question) in questions.enumerated() {
@@ -2660,9 +2818,11 @@ private final class UserQuestionCard: NSBox {
             answers[question["id"] as! String] = ["answers": answer.isEmpty ? [] : [answer]]
             summary.append(question["isSecret"] as? Bool == true ? "已填写私密回答" : answer)
         }
-        let callback = onSubmit
-        finish(skip ? "已跳过 · 未提供答案" : "已回答 · 继续任务")
-        callback?(answers, skip ? "已跳过问题" : summary.joined(separator: "；"))
+        guard onSubmit(answers, skip ? "已跳过问题" : summary.joined(separator: "；")) else {
+            stateLabel.stringValue = "回复未发送"
+            return
+        }
+        finish(skip ? "已跳过 · 未提供答案" : "已发送")
     }
     #if CONNECTION_TESTS
     static func testInteractions() {
@@ -2672,7 +2832,7 @@ private final class UserQuestionCard: NSBox {
         ]
         let card = UserQuestionCard(questions: questions)
         var results: [JSON] = []
-        card.onSubmit = { answers, _ in results.append(answers) }
+        card.onSubmit = { answers, _ in results.append(answers); return true }
         card.submit(skip: false)
         precondition(results.isEmpty) // Never submit an implicit default.
         card.optionGroups[0][0].state = .on
@@ -2685,15 +2845,23 @@ private final class UserQuestionCard: NSBox {
         card.submit(skip: false)
         precondition(results.count == 1)
         let skipped = UserQuestionCard(questions: questions)
-        skipped.onSubmit = { answers, _ in results.append(answers) }
+        skipped.onSubmit = { answers, _ in results.append(answers); return true }
         skipped.submit(skip: true)
         precondition((results[1]["style"] as? JSON)?["answers"] as? [String] == [])
         let custom = UserQuestionCard(questions: [questions[0]])
         custom.optionGroups[0][0].state = .on
         custom.fields[0].stringValue = "自定义方式"
-        custom.onSubmit = { answers, _ in results.append(answers) }
+        custom.onSubmit = { _, _ in false }
+        custom.submit(skip: false)
+        precondition(custom.sendButton.isEnabled && custom.fields[0].stringValue == "自定义方式")
+        custom.onSubmit = { answers, _ in results.append(answers); return true }
         custom.submit(skip: false)
         precondition((results[2]["style"] as? JSON)?["answers"] as? [String] == ["自定义方式"])
+    }
+
+    func testSubmit(text: String) {
+        fields[0].stringValue = text
+        sendButton.performClick(nil)
     }
     #endif
     func finish(_ state: String) {
@@ -2725,6 +2893,9 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
     private var historyPreview: String?
     var activeThreadID: String? { threadID ?? startupThreadID }
     private var isBusy = false
+    private var processingStartedAt: TimeInterval?
+    private var processingTimer: Timer?
+    private let composerHint = RoundedLabel("Enter 发送 · Shift + Enter 换行 · 仅在需要时请求执行权限", color: .tertiaryLabelColor, size: 11)
     private var isPaused = false
     private var resumeRequested = false
     private var isPresentingAPIKey = false
@@ -2760,17 +2931,19 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
     private var historyRows: [(id: String, title: String, cwd: String)] = []
     private let initialHistoryEntryLimit = 40
     private let historyEntryBatchSize = 30
+    private let maximumVisibleConversationEntries = 120
     private let maximumExtractedDocumentCharacters = 120_000
     private let maximumExtractedDocumentBytes = 8 * 1024 * 1024
     private var isShowingWelcome = false
 
     private let projectLabel = RoundedLabel("尚未选择项目", color: .secondaryLabelColor, size: 12)
-    private let headerProject = RoundedLabel("筑水帮手", color: .labelColor, size: 16, weight: .semibold)
+    private let headerProject = RoundedLabel("筑手", color: .labelColor, size: 16, weight: .semibold)
     private let headerModel = RoundedLabel("模型：glm-5.3-flash", color: .secondaryLabelColor, size: 12)
     private weak var apiSettingsButton: NSButton?
     private let inspectorModel = RoundedLabel("GLM 5.3 Flash\nResponses API · 官方 App Server", color: .secondaryLabelColor, size: 11)
     private let statusLabel = RoundedLabel("● 未连接", color: .systemOrange, size: 12)
     private var questionCards: [String: UserQuestionCard] = [:]
+    private let pendingQuestionsButton = NSButton(title: "待回答", target: nil, action: nil)
     private let messagesStack = NSStackView()
     private let activitiesStack = NSStackView()
     private let historyStack = NSStackView()
@@ -2823,7 +2996,10 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
                                                object: nil)
     }
 
-    deinit { NotificationCenter.default.removeObserver(self) }
+    deinit {
+        processingTimer?.invalidate()
+        NotificationCenter.default.removeObserver(self)
+    }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
@@ -2928,7 +3104,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         for index in 1...300 {
             history.append(.message(role: "你", text: "第 \(index) 条测试消息 " + longPath))
             history.append(.reasoning("第 \(index) 条思考摘要 " + longPath))
-            history.append(.message(role: "GLM Agent", text: "第 \(index) 条回答 " + String(repeating: "历史内容 ", count: 20)))
+            history.append(.message(role: "Agent", text: "第 \(index) 条回答 " + String(repeating: "历史内容 ", count: 20)))
         }
         let renderStarted = CFAbsoluteTimeGetCurrent()
         renderHistory(history)
@@ -3010,7 +3186,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
 
     private func makeSidebar() -> NSView {
         let view = panel()
-        let logo = RoundedLabel("筑水帮手", color: .white, size: 22, weight: .bold)
+        let logo = RoundedLabel("筑手", color: .white, size: 22, weight: .bold)
         let current = RoundedLabel("当前项目", color: .secondaryLabelColor, size: 11, weight: .medium)
         let choose = button("选择项目文件夹…", action: #selector(selectProject))
         choose.controlSize = .large
@@ -3097,10 +3273,18 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         headerModel.widthAnchor.constraint(equalTo: titleStack.widthAnchor).isActive = true
         let settings = button("设置 API", action: #selector(editAPIKey))
         apiSettingsButton = settings
-        settings.translatesAutoresizingMaskIntoConstraints = false
         settings.setContentHuggingPriority(.required, for: .horizontal)
         settings.setContentCompressionResistancePriority(.required, for: .horizontal)
-        header.addSubview(settings)
+        pendingQuestionsButton.target = self
+        pendingQuestionsButton.action = #selector(revealPendingQuestion)
+        pendingQuestionsButton.bezelStyle = .rounded
+        pendingQuestionsButton.toolTip = "跳到下一张待回答的问题卡"
+        pendingQuestionsButton.isHidden = true
+        let headerActions = NSStackView(views: [pendingQuestionsButton, settings])
+        headerActions.orientation = .horizontal
+        headerActions.spacing = 8
+        headerActions.translatesAutoresizingMaskIntoConstraints = false
+        header.addSubview(headerActions)
         NSLayoutConstraint.activate([
             header.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 28),
             header.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -28),
@@ -3108,11 +3292,9 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
             header.heightAnchor.constraint(equalToConstant: 45),
             titleStack.leadingAnchor.constraint(equalTo: header.leadingAnchor),
             titleStack.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-            titleStack.trailingAnchor.constraint(equalTo: settings.leadingAnchor, constant: -20),
-            headerProject.trailingAnchor.constraint(lessThanOrEqualTo: settings.leadingAnchor, constant: -20),
-            headerModel.trailingAnchor.constraint(lessThanOrEqualTo: settings.leadingAnchor, constant: -20),
-            settings.trailingAnchor.constraint(equalTo: header.trailingAnchor),
-            settings.centerYAnchor.constraint(equalTo: header.centerYAnchor)
+            titleStack.trailingAnchor.constraint(equalTo: headerActions.leadingAnchor, constant: -20),
+            headerActions.trailingAnchor.constraint(equalTo: header.trailingAnchor),
+            headerActions.centerYAnchor.constraint(equalTo: header.centerYAnchor)
         ])
 
         chatScroll.hasVerticalScroller = true
@@ -3315,7 +3497,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         stopButton.isHidden = true
         stopButton.translatesAutoresizingMaskIntoConstraints = false
         inputBox.contentView!.addSubview(stopButton)
-        let hint = RoundedLabel("Enter 发送 · Shift + Enter 换行 · 仅在需要时请求执行权限", color: .tertiaryLabelColor, size: 11)
+        let hint = composerHint
         view.addSubview(hint)
         composerTopConstraint = composerScroll.topAnchor.constraint(equalTo: inputBox.contentView!.topAnchor, constant: 9)
         inputBoxHeightConstraint = inputBox.heightAnchor.constraint(equalToConstant: 118)
@@ -3609,7 +3791,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
             try png.write(to: url, options: .atomic)
             guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
                   size > 0 else {
-                throw NSError(domain: "筑水帮手", code: 1001,
+                throw NSError(domain: "筑手", code: 1001,
                               userInfo: [NSLocalizedDescriptionKey: "截图已粘贴，但保存后的 PNG 文件为空。请重新截图后再粘贴。"])
             }
             addAttachments([url])
@@ -3692,7 +3874,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
             return "\(index + 1). \(kind)：\(url.lastPathComponent)\(size)\n   绝对路径：\(url.path)"
         }
         return """
-        [筑水帮手附件上下文]
+        [筑手附件上下文]
         桌面端已确认以下附件存在且可读，并已随本轮一起提交。不要回答“没有收到附件”。非图片文件必须先使用文件或命令工具检查下面的绝对路径，再判断能否解析其内容：
         \(lines.joined(separator: "\n"))
         """
@@ -3859,7 +4041,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         deferredHistoryEntries.removeAll()
         olderMessagesButton = nil
         isShowingWelcome = true
-        let title = RoundedLabel("和 GLM 一起完成任务", color: .labelColor, size: 25, weight: .semibold)
+        let title = RoundedLabel("和筑手一起完成任务", color: .labelColor, size: 25, weight: .semibold)
         messagesStack.addArrangedSubview(title)
     }
 
@@ -4400,6 +4582,8 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
     }
 
     private func resetConversation(clearWorkspace: Bool) {
+        cancelProcessingTimer()
+        closeUserQuestions()
         RunningTaskRegistry.shared.setRunning(false, threadID: threadID)
         threadID = nil
         startupThreadID = nil
@@ -4510,7 +4694,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
             isShowingWelcome = false
         }
         let row = makeMessageRow(role: role, text: text, retryEnabled: role == "你")
-        messagesStack.addArrangedSubview(row)
+        appendConversationView(row)
         row.widthAnchor.constraint(equalTo: messagesStack.widthAnchor).isActive = true
         scrollChatToBottom(force: shouldFollow)
         if role != "你", let bubble = row.arrangedSubviews.last as? MessageBubble {
@@ -4541,9 +4725,9 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         let row = NSStackView()
         row.orientation = .vertical
         row.alignment = .centerX
-        let image = makeGeneratedImageView(url)
+        let image = makeGeneratedImageView(url, isUserImage: true)
         row.addArrangedSubview(image)
-        messagesStack.addArrangedSubview(row)
+        appendConversationView(row)
         row.widthAnchor.constraint(equalTo: messagesStack.widthAnchor).isActive = true
         image.widthAnchor.constraint(lessThanOrEqualTo: row.widthAnchor).isActive = true
         scrollChatToBottom(force: shouldFollow)
@@ -4555,7 +4739,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         row.orientation = .vertical
         row.alignment = role == "你" ? .trailing : .leading
         row.spacing = 5
-        let name = RoundedLabel(role == "你" ? "你" : "GLM Agent", color: role == "你" ? .systemBlue : .systemGreen, size: 12, weight: .medium)
+        let name = RoundedLabel(role == "你" ? "你" : "Agent", color: role == "你" ? .systemBlue : .systemGreen, size: 12, weight: .medium)
         let bubble = MessageBubble(role: role, text: text)
         if role == "你" {
             if retryEnabled {
@@ -4631,7 +4815,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
                     if !text.isEmpty { entries.append(.message(role: "你", text: text)) }
                     for url in localImages { entries.append(.userImage(url)) }
                 } else if type == "agentMessage", let text = stringValue(item["text"]), !text.isEmpty {
-                    entries.append(.message(role: "GLM Agent", text: text))
+                    entries.append(.message(role: "Agent", text: text))
                 } else if type == "dynamicToolCall",
                           stringValue(item["tool"]) == "generate_image",
                           let contentItems = item["contentItems"] as? [JSON] {
@@ -4668,6 +4852,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
                     if !summary.isEmpty { entries.append(.reasoning(summary)) }
                 }
             }
+            if let duration = processingDuration(from: turn) { entries.append(.duration(duration)) }
         }
         return entries
     }
@@ -4699,8 +4884,16 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
 
     private func insertHistoryEntry(_ entry: HistoryDisplayEntry, at index: Int, retryEnabled: Bool = false) {
         switch entry {
+        case .duration(let duration):
+            let row = TurnDurationView(duration: duration)
+            messagesStack.insertArrangedSubview(row, at: index)
+            row.widthAnchor.constraint(equalTo: messagesStack.widthAnchor).isActive = true
         case .message(let role, let text):
             let row = makeMessageRow(role: role, text: text, retryEnabled: retryEnabled)
+            messagesStack.insertArrangedSubview(row, at: index)
+            row.widthAnchor.constraint(equalTo: messagesStack.widthAnchor).isActive = true
+        case .activity(let title, let detail, let error, let expandable):
+            let row = ActivityRow(title: title, detail: detail, error: error, expandable: expandable)
             messagesStack.insertArrangedSubview(row, at: index)
             row.widthAnchor.constraint(equalTo: messagesStack.widthAnchor).isActive = true
         case .reasoning(let text):
@@ -4721,7 +4914,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
             let row = NSStackView()
             row.orientation = .vertical
             row.alignment = .centerX
-            let image = makeGeneratedImageView(url)
+            let image = makeGeneratedImageView(url, isUserImage: true)
             row.addArrangedSubview(image)
             messagesStack.insertArrangedSubview(row, at: index)
             row.widthAnchor.constraint(equalTo: messagesStack.widthAnchor).isActive = true
@@ -4730,7 +4923,11 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
     }
 
     private func makeGeneratedImageView(_ url: URL) -> GeneratedImageView {
-        let image = GeneratedImageView(fileURL: archivedImageURL(url))
+        makeGeneratedImageView(url, isUserImage: false)
+    }
+
+    private func makeGeneratedImageView(_ url: URL, isUserImage: Bool) -> GeneratedImageView {
+        let image = GeneratedImageView(fileURL: archivedImageURL(url), isUserImage: isUserImage)
         image.onViewImage = { [weak self] url in
             guard let self else { return }
             self.imagePreviewController.present(url, from: self.window)
@@ -4765,6 +4962,89 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         olderMessagesButton = button
     }
 
+    private func updateOlderMessagesButton() {
+        guard let olderMessagesButton else { return }
+        olderMessagesButton.title = "加载更早消息（还有 \(deferredHistoryEntries.count) 条）"
+    }
+
+    private func historyEntry(from view: NSView) -> HistoryDisplayEntry? {
+        if let timing = view as? TurnDurationView { return .duration(timing.duration) }
+        if let reasoning = view as? ReasoningSummaryView {
+            return .reasoning(reasoning.fullText)
+        }
+        if let activity = view as? ActivityRow {
+            return activity.historyEntry
+        }
+        guard let row = view as? NSStackView else { return nil }
+        if let bubble = row.arrangedSubviews.compactMap({ $0 as? MessageBubble }).first {
+            return .message(role: bubble.role, text: bubble.label.stringValue)
+        }
+        if let image = row.arrangedSubviews.compactMap({ $0 as? GeneratedImageView }).first {
+            return image.isUserImage ? .userImage(image.fileURL) : .viewedImage(image.fileURL)
+        }
+        return nil
+    }
+
+    private func appendConversationView(_ view: NSView) {
+        messagesStack.addArrangedSubview(view)
+        trimConversationEntriesIfNeeded()
+    }
+
+    private func trimConversationEntriesIfNeeded() {
+        let hasOlderButton = olderMessagesButton != nil
+        var remaining = messagesStack.arrangedSubviews.count - (hasOlderButton ? 1 : 0)
+        guard remaining > maximumVisibleConversationEntries else { return }
+
+        while remaining > maximumVisibleConversationEntries {
+            let firstIndex = olderMessagesButton == nil ? 0 : 1
+            guard firstIndex < messagesStack.arrangedSubviews.count else { break }
+            let view = messagesStack.arrangedSubviews[firstIndex]
+            // Keep live questions reachable even when other tools keep adding output.
+            if (view as? UserQuestionCard)?.isPending == true { break }
+            removeConversationView(view)
+            remaining -= 1
+        }
+
+        if !deferredHistoryEntries.isEmpty {
+            if olderMessagesButton == nil { insertOlderMessagesButton(at: 0) }
+            else { updateOlderMessagesButton() }
+        }
+    }
+
+    private func removeConversationView(_ view: NSView) {
+        if let entry = historyEntry(from: view) {
+            deferredHistoryEntries.append(entry)
+        }
+        if let row = view as? NSStackView,
+           let bubble = row.arrangedSubviews.compactMap({ $0 as? MessageBubble }).first {
+            if currentAssistantBubble === bubble { currentAssistantBubble = nil }
+            if latestUserBubble === bubble { latestUserBubble = nil }
+        }
+        if let reasoning = view as? ReasoningSummaryView, reasoningBubble === reasoning {
+            reasoningBubble = nil
+        }
+        if let activity = view as? ActivityRow, activeConversationActivityRow === activity {
+            activity.setMarqueeActive(false)
+            activeConversationActivityRow = nil
+        }
+        messagesStack.removeArrangedSubview(view)
+        view.removeFromSuperview()
+    }
+
+    #if CONNECTION_TESTS
+    var testVisibleTranscriptCount: Int {
+        messagesStack.arrangedSubviews.count - (olderMessagesButton == nil ? 0 : 1)
+    }
+    var testDeferredTranscriptCount: Int { deferredHistoryEntries.count }
+    func testAppendTranscriptMessages(_ count: Int) {
+        showWelcome()
+        for index in 0..<count {
+            appendMessage(role: "你", text: "性能测试消息 \(index)")
+        }
+    }
+    func testLoadOlderTranscript() { loadOlderMessages() }
+    #endif
+
     @objc private func loadOlderMessages() {
         guard !deferredHistoryEntries.isEmpty else { return }
         chatScroll.layoutSubtreeIfNeeded()
@@ -4779,6 +5059,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         let split = deferredHistoryEntries.count - count
         let batch = Array(deferredHistoryEntries[split...])
         deferredHistoryEntries.removeSubrange(split...)
+        olderMessagesButton = nil
         var insertionIndex = 0
         if !deferredHistoryEntries.isEmpty {
             insertOlderMessagesButton(at: 0)
@@ -4788,6 +5069,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
             insertHistoryEntry(entry, at: insertionIndex)
             insertionIndex += 1
         }
+        updateOlderMessagesButton()
 
         chatScroll.documentView?.layoutSubtreeIfNeeded()
         let newHeight = chatScroll.documentView?.fittingSize.height ?? oldHeight
@@ -4802,7 +5084,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         row.alignment = .centerX
         let generatedImage = makeGeneratedImageView(url)
         row.addArrangedSubview(generatedImage)
-        messagesStack.addArrangedSubview(row)
+        appendConversationView(row)
         row.widthAnchor.constraint(equalTo: messagesStack.widthAnchor).isActive = true
         generatedImage.widthAnchor.constraint(lessThanOrEqualTo: row.widthAnchor).isActive = true
         scrollChatToBottom(force: shouldFollow)
@@ -4865,10 +5147,12 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
     }
 
     private func appendConversationActivity(_ title: String, detail: String?, error: Bool) {
+        currentAssistantBubble?.finishAssistantText()
         let summary = detail?.split(whereSeparator: \.isNewline).first.map(String.init)
-        let row = (!error ? viewedImageURL(title: title, detail: detail) : nil).map(makeImageActivityRow)
+        let imageURL = !error ? viewedImageURL(title: title, detail: detail) : nil
+        let row = imageURL.map(makeImageActivityRow)
             ?? ActivityRow(title: title, detail: summary, error: error, expandable: false)
-        messagesStack.addArrangedSubview(row)
+        appendConversationView(row)
         row.widthAnchor.constraint(equalTo: messagesStack.widthAnchor).isActive = true
         activeConversationActivityRow?.setMarqueeActive(false)
         activeConversationActivityRow = nil
@@ -4930,6 +5214,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
     func appServerDidStart() { }
 
     func appServerDidStop(_ reason: String) {
+        finishProcessingTimer()
         closeUserQuestions()
         pendingDispatchToken = nil
         statusLabel.stringValue = "● 已停止"
@@ -5028,6 +5313,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
     }
 
     func appServerDidBeginTurn() {
+        startProcessingTimer()
         historyDidUpdate?([])
         isBusy = true
         isPaused = false
@@ -5054,6 +5340,8 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
     }
 
     func appServerDidCompleteTurn(_ status: String) {
+        currentAssistantBubble?.finishAssistantText()
+        finishProcessingTimer(duration: client.completedTurnDuration)
         closeUserQuestions()
         let wasBusy = isBusy
         if status.lowercased() != "completed" { pendingDispatchToken = nil }
@@ -5090,6 +5378,59 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         if wasBusy && normalizedStatus == "completed" { schedulePendingDirection() }
     }
 
+    private func startProcessingTimer() {
+        guard processingStartedAt == nil else { return }
+        processingStartedAt = ProcessInfo.processInfo.systemUptime
+        updateProcessingTimer()
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.updateProcessingTimer() }
+        timer.tolerance = 0.1
+        processingTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func updateProcessingTimer() {
+        guard let started = processingStartedAt else { return }
+        composerHint.stringValue = processingTimeText(ProcessInfo.processInfo.systemUptime - started)
+    }
+
+    private func cancelProcessingTimer() {
+        processingTimer?.invalidate()
+        processingTimer = nil
+        processingStartedAt = nil
+        composerHint.stringValue = "Enter 发送 · Shift + Enter 换行 · 仅在需要时请求执行权限"
+    }
+
+    private func finishProcessingTimer(duration: TimeInterval? = nil) {
+        guard let started = processingStartedAt else { return }
+        let elapsed = duration ?? max(0, ProcessInfo.processInfo.systemUptime - started)
+        cancelProcessingTimer()
+        let shouldFollow = isChatNearBottom()
+        let row = TurnDurationView(duration: elapsed)
+        appendConversationView(row)
+        row.widthAnchor.constraint(equalTo: messagesStack.widthAnchor).isActive = true
+        scrollChatToBottom(force: shouldFollow)
+    }
+
+    #if CONNECTION_TESTS
+    func testProcessingTimeUI() {
+        resetConversation(clearWorkspace: true)
+        startProcessingTimer()
+        processingStartedAt = ProcessInfo.processInfo.systemUptime - 5300.2
+        updateProcessingTimer()
+        precondition(composerHint.stringValue == "已处理 1小时 28分钟 20秒")
+        finishProcessingTimer(duration: 5300)
+        finishProcessingTimer()
+        precondition(processingTimer == nil && processingStartedAt == nil)
+        precondition(messagesStack.arrangedSubviews.compactMap { $0 as? TurnDurationView }.count == 1)
+        renderHistory(historyEntries(from: ["turns": [["items": [], "durationMs": 5300000]]]))
+        let restored = messagesStack.arrangedSubviews.compactMap { $0 as? TurnDurationView }
+        precondition(restored.count == 1 && restored[0].duration == 5300)
+        startProcessingTimer()
+        resetConversation(clearWorkspace: true)
+        precondition(processingTimer == nil && processingStartedAt == nil)
+    }
+    #endif
+
     func appServerDidUpdateConnection(_ message: String) {
         guard isBusy else { return }
         statusLabel.stringValue = "● " + message
@@ -5101,22 +5442,41 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
     func testUserQuestionsUI() {
         UserQuestionCard.testInteractions()
         let params: JSON = ["questions": [["id": "style", "question": "你更喜欢我接下来用哪种方式沟通？", "options": [["label": "简短直接"], ["label": "多解释一点"]]]]]
-        appServerDidReceiveServerRequest(id: 701, method: "local/userQuestions", params: params)
-        precondition(questionCards.count == 1)
+        client.testDeliverServerRequestsSynchronously = true
+        client.testBegin()
+        appServerDidBeginTurn()
+        client.testReceive(["id": 701, "method": "item/tool/requestUserInput", "params": params])
+        client.testReceive(["id": 702, "method": "item/tool/call", "params": ["tool": "ask_user", "arguments": params]])
+        precondition(pendingQuestionsButton.title == "待回答 (2)" && !pendingQuestionsButton.isHidden,
+                     "cards=\(questionCards.keys), button=\(pendingQuestionsButton.title), hidden=\(pendingQuestionsButton.isHidden)")
         precondition(messagesStack.arrangedSubviews.last is UserQuestionCard)
         conversationView.layoutSubtreeIfNeeded()
-        guard let card = questionCards["701"] else { preconditionFailure("missing question card") }
+        guard let card = questionCards["701"], let next = questionCards["702"] else { preconditionFailure("missing question cards") }
         precondition(card.frame.width > 300 && card.frame.height > 150)
         if let path = ProcessInfo.processInfo.environment["ZHUSHUI_QUESTION_SNAPSHOT"],
            let bitmap = card.bitmapImageRepForCachingDisplay(in: card.bounds) {
             card.cacheDisplay(in: card.bounds, to: bitmap)
             try! bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: path))
         }
-        appServerDidReceiveServerRequest(id: 701, method: "local/userQuestionsResolved", params: [:])
-        precondition(questionCards.isEmpty)
-        appServerDidReceiveServerRequest(id: 702, method: "local/userQuestions", params: params)
+        for index in 0..<maximumVisibleConversationEntries {
+            appendMessage(role: "Agent", text: "执行记录 \(index)")
+        }
+        precondition(messagesStack.arrangedSubviews.contains(card) && messagesStack.arrangedSubviews.contains(next))
+        card.testSubmit(text: "第一张")
+        precondition(!card.isPending && next.isPending)
+        precondition(statusLabel.stringValue == "● 等待你的回答" && pendingQuestionsButton.title == "待回答 (1)")
+        client.testNotify("serverRequest/resolved", ["requestId": 701])
+        precondition(next.isPending && !pendingQuestionsButton.isHidden)
+        next.testSubmit(text: "第二张")
+        precondition(questionCards.isEmpty && pendingQuestionsButton.isHidden)
+        let first = client.testResponses.first?["result"] as? JSON
+        precondition(((first?["answers"] as? JSON)?["style"] as? JSON)?["answers"] as? [String] == ["第一张"])
+        let second = client.testResponses.last?["result"] as? JSON
+        precondition(((second?["contentItems"] as? [JSON])?.first?["text"] as? String)?.contains("第二张") == true)
+        client.testReceive(["id": 703, "method": "item/tool/requestUserInput", "params": params])
         appServerDidCompleteTurn("interrupted")
-        precondition(questionCards.isEmpty)
+        precondition(questionCards.isEmpty && pendingQuestionsButton.isHidden)
+        client.stop()
     }
 
     func testPauseResumeUI() {
@@ -5265,9 +5625,9 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
     func testRetryMessageUI() {
         renderHistory([
             .message(role: "你", text: "第一问"),
-            .message(role: "GLM Agent", text: "第一答"),
+            .message(role: "Agent", text: "第一答"),
             .message(role: "你", text: "最后一问"),
-            .message(role: "GLM Agent", text: "最后一答")
+            .message(role: "Agent", text: "最后一答")
         ])
         let bubbles = messagesStack.arrangedSubviews.compactMap { view in
             (view as? NSStackView)?.arrangedSubviews.last as? MessageBubble
@@ -5403,9 +5763,9 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         stopActivityMarquee()
         let shouldFollow = isChatNearBottom()
         if let currentAssistantBubble {
-            currentAssistantBubble.label.stringValue += delta
+            currentAssistantBubble.appendAssistantText(delta)
         } else {
-            appendMessage(role: "GLM Agent", text: delta)
+            appendMessage(role: "Agent", text: delta)
         }
         scrollChatToBottom(force: shouldFollow)
     }
@@ -5423,7 +5783,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
             return
         }
         let box = ReasoningSummaryView(text: text)
-        messagesStack.addArrangedSubview(box)
+        appendConversationView(box)
         box.widthAnchor.constraint(lessThanOrEqualTo: messagesStack.widthAnchor).isActive = true
         reasoningBubble = box
     }
@@ -5502,6 +5862,28 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
     private func closeUserQuestions() {
         questionCards.values.forEach { $0.finish("问题已结束") }
         questionCards.removeAll()
+        pendingQuestionsButton.isHidden = true
+        trimConversationEntriesIfNeeded()
+    }
+
+    private func updatePendingQuestions() {
+        let count = questionCards.count
+        pendingQuestionsButton.isHidden = count == 0
+        if count > 0 {
+            pendingQuestionsButton.title = "待回答 (\(count))"
+            statusLabel.stringValue = "● 等待你的回答"
+            statusLabel.textColor = .systemOrange
+        } else if isBusy {
+            statusLabel.stringValue = "● 执行中"
+        }
+    }
+
+    @objc private func revealPendingQuestion() {
+        guard let card = messagesStack.arrangedSubviews.compactMap({ $0 as? UserQuestionCard })
+            .first(where: \.isPending) else { return }
+        chatScroll.layoutSubtreeIfNeeded()
+        chatScroll.documentView?.layoutSubtreeIfNeeded()
+        card.scrollToVisible(card.bounds)
     }
 
     func appServerDidReceiveServerRequest(id: Any, method: String, params: JSON) {
@@ -5545,21 +5927,38 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
             guard let questions = validUserQuestions(params) else { return }
             let key = stringValue(id) ?? ""
             guard questionCards[key] == nil else { return }
+            if isShowingWelcome {
+                if let welcome = messagesStack.arrangedSubviews.first { removeConversationView(welcome) }
+                isShowingWelcome = false
+            }
+            let firstPending = questionCards.isEmpty
             let card = UserQuestionCard(questions: questions)
             questionCards[key] = card
-            messagesStack.addArrangedSubview(card)
+            currentAssistantBubble?.finishAssistantText()
+            currentAssistantBubble = nil
+            reasoningBubble = nil
+            appendConversationView(card)
             card.widthAnchor.constraint(equalTo: messagesStack.widthAnchor).isActive = true
-            statusLabel.stringValue = "● 等待你的回答"
             card.onSubmit = { [weak self] answers, summary in
-                guard let self, self.questionCards.removeValue(forKey: key) != nil else { return }
-                self.client.respondToUserInput(id, answers: answers)
+                guard let self, self.questionCards[key] != nil,
+                      self.client.respondToUserInput(id, answers: answers) else { return false }
+                self.questionCards.removeValue(forKey: key)
                 self.appendActivity("你的回答", detail: summary, error: false)
-                self.statusLabel.stringValue = "● 执行中"
+                self.updatePendingQuestions()
+                DispatchQueue.main.async { [weak self] in
+                    self?.trimConversationEntriesIfNeeded()
+                    self?.revealPendingQuestion()
+                }
+                return true
             }
-            scrollChatToBottom(force: true)
+            updatePendingQuestions()
+            if firstPending { revealPendingQuestion() }
         case "local/userQuestionsResolved":
-            questionCards.removeValue(forKey: stringValue(id) ?? "")?.finish("问题已结束")
-            if isBusy && questionCards.isEmpty { statusLabel.stringValue = "● 执行中" }
+            if let card = questionCards.removeValue(forKey: stringValue(id) ?? "") {
+                card.finish("问题已结束")
+                trimConversationEntriesIfNeeded()
+                updatePendingQuestions()
+            }
         default:
             client.respond(to: id, method: method, approved: false)
         }
@@ -5588,15 +5987,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let appItem = NSMenuItem()
         mainMenu.addItem(appItem)
-        let appMenu = NSMenu(title: "筑水帮手")
+        let appMenu = NSMenu(title: "筑手")
         appItem.submenu = appMenu
-        appMenu.addItem(withTitle: "关于筑水帮手", action: Selector(("orderFrontStandardAboutPanel:")), keyEquivalent: "")
+        appMenu.addItem(withTitle: "关于筑手", action: Selector(("orderFrontStandardAboutPanel:")), keyEquivalent: "")
         appMenu.addItem(NSMenuItem.separator())
-        appMenu.addItem(withTitle: "隐藏筑水帮手", action: Selector(("hide:")), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "隐藏筑手", action: Selector(("hide:")), keyEquivalent: "h")
         appMenu.addItem(withTitle: "隐藏其他", action: Selector(("hideOtherApplications:")), keyEquivalent: "h").keyEquivalentModifierMask = [.command, .option]
         appMenu.addItem(withTitle: "全部显示", action: Selector(("unhideAllApplications:")), keyEquivalent: "")
         appMenu.addItem(NSMenuItem.separator())
-        appMenu.addItem(withTitle: "退出筑水帮手", action: Selector(("terminate:")), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "退出筑手", action: Selector(("terminate:")), keyEquivalent: "q")
 
         let editItem = NSMenuItem()
         mainMenu.addItem(editItem)
@@ -5780,7 +6179,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let host = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1380, height: 860),
                                 styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                 backing: .buffered, defer: false)
-            host.title = "筑水帮手"
+            host.title = "筑手"
             host.minSize = NSSize(width: 1025, height: 650)
             host.collectionBehavior = [.canJoinAllSpaces]
             host.isReleasedWhenClosed = false

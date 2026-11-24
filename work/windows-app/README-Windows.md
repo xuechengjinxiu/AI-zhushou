@@ -1,4 +1,13 @@
-# 筑水帮手 Windows v0.6.0 · build47
+# 筑手 Windows v0.6.0 · build56
+
+build56 修复连续提问时的回复流程。顶部「待回答」显示剩余卡片数量，点击会跳到下一张。
+
+build55 按项目文件夹汇总历史会话，可从组标题新建同文件夹会话或删除整组历史。推理程度新增「极高」。
+
+build54 支持在最后一轮结束后，点击最后一条用户消息下方的「编辑并重发」。确认后会替换这轮对话并保留原附件；工作区文件的改动不会撤销。
+
+build50 将应用更名为“筑手”，对话中的助手名称统一为“Agent”。
+build51 将欢迎语更新为“和筑手一起完成任务”。
 
 build47 修复单宿主窗口下并行会话切换的布局闪动，并保持运行中的会话始终出现在共享历史列表；侧栏只更新变化的行。
 build45 修复暂停后点击开始只恢复连接的问题：点击 ▶ 后自动从原会话上下文续跑，不要求重新输入，也不新增用户提示词；连接恢复期间的开始操作会等待并且只续跑一次。
@@ -25,17 +34,17 @@ cd work\windows-app
 
 完成后：
 
-- `dist\Codex GLM\Codex GLM.exe` 是可运行目录版；
-- `outputs\Codex-GLM-Windows-x64.zip` 是可发给同事的压缩包。
-- `outputs\Zhushui-Windows-x64-v0.6.0-build47.zip` 是同一份带版本号的运行包，旁边有 SHA-256 校验文件。
+- `dist\筑手\筑手.exe` 是可运行目录版；
+- `outputs\Zhushou-Windows-x64.zip` 是可发给同事的压缩包。
+- `outputs\Zhushou-Windows-x64-v0.6.0-build56.zip` 是同一份带版本号的运行包，旁边有 SHA-256 校验文件。
 
 构建脚本会在压缩前把程序复制到一个临时目录，并真实启动打包后的 EXE 做离线自检。自检覆盖 `_ctypes/libffi`、SSL、Windows DPAPI、Tk 界面、停止/调整方向状态切换、输入滚动、附件布局、侧边栏省略、图片预览与 Esc 关闭，以及内置 App Server 和 Code Mode Host。任一检查失败时脚本会直接失败，不会生成新的可分发 ZIP。构建同时兼容 Python.org 和把运行库放在 `Library\bin` 的 Conda 类 Python 布局；是否可用以 EXE 的实际自检结果为准，不依赖某个固定 DLL 文件名。
 
-也可以将构建包中的 `work/windows-app` 和 `.github/workflows/build-windows.yml` 按原结构放入自己的 GitHub 仓库，在 Actions 中手动运行 `Build Codex GLM for Windows`，然后下载生成的 artifact。不要上传个人配置、聊天记录或项目文件。
+也可以将构建包中的 `work/windows-app` 和 `.github/workflows/build-windows.yml` 按原结构放入自己的 GitHub 仓库，在 Actions 中手动运行 `Build Zhushou for Windows`，然后下载生成的 artifact。不要上传个人配置、聊天记录或项目文件。
 
 ## 使用方式
 
-1. 双击 `Codex GLM.exe`。
+1. 双击 `筑手.exe`。
 2. 第一次启动时填写 API 站点和每位使用者自己的 API Key。站点可以填写 `https://toapis.cn`、`https://ai.gjxtech.com` 等兼容服务；Key 会使用 Windows DPAPI 保存在本机，不写入项目文件。
 3. 点击“选择项目文件夹”，或直接使用不绑定项目的通用会话。
 4. 在输入框描述任务。输入框下方可以切换 `glm-5.3-flash`、`gpt-5.6-sol`、`gpt-6-astra` 和 `gpt-6.1-sol`。模型是否可用取决于所配置的 API 服务，切换会在下一轮请求生效。
@@ -53,7 +62,7 @@ API 站点会自动转换为 `站点/v1` 供 Agent 使用，并以 `站点/v1/im
 
 ## 分发提醒
 
-- 必须分发完整的 `Codex-GLM-Windows-x64.zip`，不能只复制 `Codex GLM.exe`；解压后也不能删除或移动旁边的 `_internal` 文件夹。
+- 必须分发完整的 `Zhushou-Windows-x64.zip`，不能只复制 `筑手.exe`；解压后也不能删除或移动旁边的 `_internal` 文件夹。
 - 旧包如果报 `DLL load failed while importing _ctypes` 或误报缺少 `libffi-*.dll`，请删除旧的解压目录，使用修复后重新构建的 ZIP。新构建支持 Python 3.11–3.13 x64，并兼容不同 Python 发行版的运行库布局。
 - 不要把 API Key 写进源码、构建脚本、压缩包或 GitHub Actions 配置。请让每位同事首次启动时自己填写。
 - PyInstaller 未签名程序可能触发 Windows Defender SmartScreen，这是正常的未签名提示。正式对外分发建议购买并配置代码签名证书。

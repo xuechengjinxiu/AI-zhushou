@@ -85,7 +85,7 @@ executable = EXE(
     analysis.scripts,
     [],
     exclude_binaries=True,
-    name="Codex GLM",
+    name="筑手",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -99,5 +99,5 @@ bundle = COLLECT(
     analysis.datas,
     strip=False,
     upx=False,
-    name="Codex GLM",
+    name="筑手",
 )

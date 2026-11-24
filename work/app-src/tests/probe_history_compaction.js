@@ -10,7 +10,7 @@ const idleTimeoutMs = Number(process.env.CODEX_GLM_PROBE_IDLE_TIMEOUT_MS || "300
 const probeTimeoutMs = Number(process.env.CODEX_GLM_PROBE_TIMEOUT_MS || "420000");
 
 const projectRoot = path.resolve(__dirname, "../../..");
-const executable = path.join(projectRoot, "outputs/筑水帮手.app/Contents/Resources/codex-app-server");
+const executable = path.join(projectRoot, "outputs/筑手.app/Contents/Resources/codex-app-server");
 const codexHome = path.join(process.env.HOME, "Library/Application Support/CodexGLM");
 const settings = path.join(codexHome, "api-settings.plist");
 const token = execFileSync("/usr/bin/plutil", ["-extract", "apiKey", "raw", settings], { encoding: "utf8" }).trim();
@@ -85,7 +85,7 @@ child.on("exit", (code) => {
 send({
   id: 1,
   method: "initialize",
-  params: { clientInfo: { name: "codex_glm_compaction_probe", title: "筑水帮手压缩测试", version: "1" }, capabilities: { experimentalApi: true } },
+  params: { clientInfo: { name: "codex_glm_compaction_probe", title: "筑手压缩测试", version: "1" }, capabilities: { experimentalApi: true } },
 });
 
 setTimeout(() => {

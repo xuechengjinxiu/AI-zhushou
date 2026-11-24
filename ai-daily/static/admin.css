@@ -1,0 +1,97 @@
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;600;700;800&display=swap');
+:root { font-family: 'DM Sans','Noto Sans SC',system-ui,sans-serif; color: #1d3029; background: #f5f7f4; letter-spacing: 0; }
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100dvh; }
+button, input, textarea { font: inherit; }
+button { cursor: pointer; }
+[hidden] { display: none !important; }
+button:focus-visible, input:focus-visible, textarea:focus-visible, a:focus-visible { outline: 2px solid #5eae86; outline-offset: 2px; }
+.admin-header { height: 74px; border-bottom: 1px solid #dce5dc; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 0 clamp(20px,4vw,54px); background: #fff; }
+.brand { display: inline-flex; align-items: center; gap: 11px; color: #1c3128; text-decoration: none; font-size: 17px; font-weight: 800; white-space: nowrap; }
+.brand-mark { width: 36px; height: 36px; display: grid; place-items: center; border-radius: 5px; background: #17382d; color: #fff; font-size: 20px; }
+.brand-mark span { color: #ed9779; }
+.brand small { display: block; color: #788c80; font-size: 10px; font-weight: 700; }
+.header-actions { display: flex; align-items: center; gap: 20px; }
+.header-link { border: 0; background: none; color: #4c6959; text-decoration: none; display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 700; white-space: nowrap; padding: 5px; }
+.header-link:hover { color: #153e2b; }
+.header-link svg { width: 16px; height: 16px; }
+.login-view { min-height: calc(100dvh - 74px); display: grid; place-items: center; padding: 25px; }
+.login-panel { width: min(390px,100%); }
+.login-icon { width: 52px; height: 52px; display: grid; place-items: center; border: 1px solid #b9d8c2; background: #e5f2e9; color: #216244; border-radius: 6px; }
+.login-icon svg { width: 25px; height: 25px; }
+.login-panel h1 { margin: 20px 0 5px; font-size: 27px; }
+.login-panel > p { font-size: 13px; color: #748679; margin: 0 0 29px; }
+#login-form { display: grid; gap: 11px; }
+#login-form label, .note-label { font-size: 12px; font-weight: 800; color: #385548; }
+#login-form input, .note-label textarea { width: 100%; border: 1px solid #cfdcd1; border-radius: 4px; background: #fff; padding: 11px 12px; color: #1b3327; outline: none; }
+#login-form input:focus, .note-label textarea:focus { border-color: #519875; box-shadow: 0 0 0 3px #51987520; }
+.form-error, .page-error { color: #a64f40; font-size: 12px; line-height: 1.5; margin: 0; }
+.form-error:empty, .page-error:empty { display: none; }
+.primary-button { min-height: 44px; border: 0; background: #1c6044; color: #fff; border-radius: 4px; display: inline-flex; justify-content: center; align-items: center; gap: 8px; padding: 10px 16px; font-size: 12px; font-weight: 800; }
+.primary-button:hover { background: #144b35; }
+.primary-button:disabled, .decision-button:disabled { opacity: .6; cursor: wait; }
+.primary-button svg { width: 16px; height: 16px; }
+.review-view { max-width: 1400px; margin: auto; padding: 33px clamp(20px,4vw,54px) 48px; }
+.review-heading { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; }
+.eyebrow { font-size: 10px; font-weight: 800; color: #478262; letter-spacing: 1px; }
+.review-heading h1 { font-size: 26px; line-height: 1.2; margin: 5px 0 0; }
+.refresh-button { width: 36px; height: 36px; display: grid; place-items: center; background: #fff; color: #426755; border: 1px solid #d4dfd5; border-radius: 4px; }
+.refresh-button svg { width: 17px; height: 17px; }
+.review-tabs { display: flex; gap: 25px; border-bottom: 1px solid #dce5dd; margin: 26px 0 0; overflow-x: auto; scrollbar-width: none; }
+.review-tabs::-webkit-scrollbar { display: none; }
+.review-tabs button { position: relative; flex: none; border: 0; background: none; color: #77877b; padding: 0 2px 14px; font-size: 13px; font-weight: 800; }
+.review-tabs button.active { color: #205940; }
+.review-tabs button.active:after { content: ''; position: absolute; left: 0; right: 0; bottom: -1px; height: 3px; background: #278153; }
+.review-tabs span { display: inline-block; min-width: 19px; text-align: center; border-radius: 3px; padding: 2px 4px; margin-left: 4px; background: #e4ebe5; font-size: 10px; }
+.review-layout { display: grid; grid-template-columns: minmax(270px, 360px) minmax(0,1fr); min-height: 560px; border-bottom: 1px solid #dce5dd; }
+.review-list { border-right: 1px solid #dce5dd; min-width: 0; }
+.review-list-item { display: block; width: 100%; text-align: left; padding: 19px 18px 18px 0; border: 0; border-bottom: 1px solid #e1e9e1; background: transparent; color: #20352a; }
+.review-list-item.active { background: #eaf1e9; box-shadow: -12px 0 #eaf1e9; }
+.review-list-item:hover { background: #eef3ed; }
+.review-list-item .item-top { display: flex; gap: 9px; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.kind-label { color: #276b4b; font-size: 10px; font-weight: 800; }
+.item-date { color: #89988b; font-size: 10px; }
+.review-list-item strong { display: block; font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
+.review-list-item .item-foot { display: block; font-size: 11px; color: #7b8b7e; margin-top: 8px; overflow-wrap: anywhere; }
+.list-state, .detail-empty { display: grid; place-content: center; justify-items: center; text-align: center; min-height: 330px; padding: 25px; color: #87998a; font-size: 12px; }
+.list-state svg, .detail-empty svg { width: 25px; height: 25px; }
+.review-detail { min-width: 0; }
+.detail-content { padding: 25px clamp(22px,3vw,45px) 40px; }
+.detail-top { display: flex; justify-content: space-between; gap: 12px; align-items: center; }
+.detail-top small { color: #7b8b7e; font-size: 11px; }
+.detail-content h2 { font-size: 22px; line-height: 1.4; margin: 13px 0 13px; overflow-wrap: anywhere; }
+.detail-summary { font-size: 13px; color: #526a59; line-height: 1.7; margin: 0 0 18px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.detail-meta { display: flex; gap: 13px; flex-wrap: wrap; color: #7b8c7e; font-size: 11px; margin-bottom: 20px; }
+.media-preview { width: min(100%, 500px); max-height: 420px; min-height: 180px; display: flex; justify-content: center; align-items: center; background: #18221e; border-radius: 4px; overflow: hidden; }
+.media-preview img, .media-preview video { display: block; max-width: 100%; max-height: 420px; object-fit: contain; }
+.body-copy { margin-top: 20px; border-top: 1px solid #dde6de; padding-top: 16px; }
+.body-copy h3 { font-size: 12px; color: #2f7653; margin: 0 0 9px; }
+.body-copy p { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; line-height: 1.8; margin: 0; }
+.review-actions { margin-top: 25px; padding-top: 19px; border-top: 1px solid #dde6de; }
+.note-label { display: grid; gap: 9px; }
+.note-label textarea { min-height: 68px; resize: vertical; font-size: 12px; font-weight: 500; line-height: 1.5; }
+.action-row { display: flex; gap: 9px; flex-wrap: wrap; margin-top: 14px; }
+.decision-button { min-height: 40px; border-radius: 4px; display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding: 8px 13px; font-size: 12px; font-weight: 800; }
+.decision-button svg { width: 16px; height: 16px; }
+.approve-button { background: #1d6444; color: #fff; border: 1px solid #1d6444; }
+.approve-button:hover { background: #154f35; }
+.reject-button { background: #fff; color: #9b4a3d; border: 1px solid #d7b8af; }
+.reject-button:hover { background: #f9ebe6; }
+.review-note { margin-top: 20px; border-top: 1px solid #dde6de; padding-top: 15px; color: #866250; font-size: 12px; line-height: 1.6; white-space: pre-wrap; }
+.page-error { margin-top: 12px; }
+@media (max-width: 800px) {
+  .review-layout { grid-template-columns: 1fr; }
+  .review-list { border-right: 0; }
+  .review-list-item { padding-right: 8px; }
+  .review-detail { border-top: 1px solid #dce5dd; }
+  .detail-content { padding: 23px 0 38px; }
+  .detail-empty { min-height: 150px; }
+  .review-view { padding-top: 25px; }
+}
+@media (max-width: 460px) {
+  .admin-header { padding: 0 15px; }
+  .header-actions { gap: 7px; }
+  .header-link { font-size: 11px; }
+  .header-link svg { width: 14px; height: 14px; }
+  .review-tabs { gap: 17px; }
+}

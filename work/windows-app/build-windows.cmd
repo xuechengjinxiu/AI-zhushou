@@ -10,5 +10,5 @@ if errorlevel 1 (
 )
 echo.
 echo Build complete. The distributable ZIP is in:
-echo %~dp0outputs\Codex-GLM-Windows-x64.zip
+echo %~dp0outputs\Zhushou-Windows-x64.zip
 pause

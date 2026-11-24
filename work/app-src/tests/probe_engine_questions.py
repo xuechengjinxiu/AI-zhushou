@@ -15,8 +15,8 @@ import time
 
 class Endpoint(http.server.BaseHTTPRequestHandler):
     bodies = []
-    tool = "ask_user"
-    answered = False
+    tools = []
+    next_question = 0
 
     def log_message(self, *_):
         pass
@@ -35,13 +35,15 @@ class Endpoint(http.server.BaseHTTPRequestHandler):
 
         event("response.created", response=response)
         output = []
-        if not self.answered:
-            Endpoint.answered = True
+        if self.next_question < len(self.tools):
+            index = self.next_question
+            tool = self.tools[index]
+            Endpoint.next_question += 1
             questions = [{"id": "style", "header": "偏好", "question": "你喜欢哪种方式？", "options": [
                 {"label": "简短直接", "description": "简明表达"}, {"label": "多解释一点", "description": "附带说明"}]}]
-            if self.tool == "request_user_input":
+            if tool == "request_user_input":
                 questions[0].update(isOther=True, isSecret=False)
-            item = {"id": "fc_question", "type": "function_call", "call_id": "call_question", "name": self.tool,
+            item = {"id": f"fc_question_{index}", "type": "function_call", "call_id": f"call_question_{index}", "name": tool,
                     "arguments": json.dumps({"questions": questions}, ensure_ascii=False), "status": "completed"}
             event("response.output_item.added", output_index=0, item={**item, "arguments": "", "status": "in_progress"})
             event("response.function_call_arguments.delta", output_index=0, item_id=item["id"], delta=item["arguments"])
@@ -54,7 +56,8 @@ class Endpoint(http.server.BaseHTTPRequestHandler):
 def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Endpoint)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    binary = Path(__file__).resolve().parents[3] / "work/codex-server/codex-app-server"
+    binary = Path(os.environ.get("ZHUSHOU_APP_SERVER") or
+                  Path(__file__).resolve().parents[3] / "work/codex-server/codex-app-server")
     with tempfile.TemporaryDirectory() as folder:
         args = [str(binary), "app-server", "--stdio"]
         config = {"model": '"glm-5.3-flash"', "model_provider": '"local_test"',
@@ -113,18 +116,25 @@ def main():
                     start()
                     send({"id": 3, "method": "thread/resume", "params": {"threadId": thread}})
                     wait(lambda m: m.get("id") == 3)
-                Endpoint.tool, Endpoint.answered = tool, False
+                Endpoint.tools = [tool, "request_user_input"] if index == 0 else [tool]
+                Endpoint.next_question = 0
+                first_body = len(Endpoint.bodies)
                 send({"id": 10 + index, "method": "turn/start", "params": {"threadId": thread, "input": [{"type": "text", "text": "Ask my preference and continue."}]}})
-                method = "item/tool/call" if tool == "ask_user" else "item/tool/requestUserInput"
-                request = wait(lambda m: m.get("method") == method and "id" in m)
-                assert request["params"].get("questions", [{"id": "style"}])[0]["id"] == "style"
-                answers = {"answers": {"style": {"answers": ["简短直接"]}}}
-                result = {"success": True, "contentItems": [{"type": "inputText", "text": json.dumps(answers, ensure_ascii=False)}]} if tool == "ask_user" else answers
-                send({"id": request["id"], "result": result})
+                replies = []
+                for number, pending_tool in enumerate(Endpoint.tools):
+                    method = "item/tool/call" if pending_tool == "ask_user" else "item/tool/requestUserInput"
+                    request = wait(lambda m: m.get("method") == method and "id" in m)
+                    assert request["params"].get("questions", [{"id": "style"}])[0]["id"] == "style"
+                    reply = f"第{index}-{number}个回答"
+                    replies.append(reply)
+                    answers = {"answers": {"style": {"answers": [reply]}}}
+                    result = {"success": True, "contentItems": [{"type": "inputText", "text": json.dumps(answers, ensure_ascii=False)}]} if pending_tool == "ask_user" else answers
+                    send({"id": request["id"], "result": result})
                 finished = wait(lambda m: m.get("method") == "turn/completed")
                 assert finished["params"]["turn"]["status"] == "completed", finished
-                assert "简短直接" in json.dumps(Endpoint.bodies[-1], ensure_ascii=False)
-                print("PASS", tool, "resumed" if index == 2 else "new thread", "answer reaches model and turn completes")
+                for number, reply in enumerate(replies):
+                    assert reply in json.dumps(Endpoint.bodies[first_body + number + 1], ensure_ascii=False), reply
+                print("PASS", "+".join(Endpoint.tools), "resumed" if index == 2 else "same turn", "answers reach model and turn completes")
         finally:
             if process and process.poll() is None:
                 process.terminate()

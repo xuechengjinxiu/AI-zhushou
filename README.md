@@ -1,6 +1,6 @@
-# Desktop Agent · 筑水帮手
+# Desktop Agent · 筑手
 
-面向建筑设计和日常项目工作的本地桌面 Agent。仓库包含 macOS 原生客户端、Windows 桌面客户端，以及早期 Python 桌面 / 网页原型。当前两端版本均为 **v0.6.0 · build43**，默认开发分支为 `main`。
+面向建筑设计和日常项目工作的本地桌面 Agent。仓库包含 macOS 原生客户端、Windows 桌面客户端，以及早期 Python 桌面 / 网页原型。两端当前版本为 **v0.6.0 · build56**，默认开发分支为 `main`。build56 修复了连续提问时的回复流程，顶部「待回答」可跳到下一张问题卡。
 
 正式客户端通过内置 Codex App Server 与兼容 Responses API 的模型服务通信，可以读取附件、修改项目文件、运行本机工具、生成图片，并展示任务状态与执行记录。模型服务地址和 API Key 由每位使用者首次启动时自行配置。
 
@@ -66,7 +66,7 @@ shasum -a 256 work/codex-server/codex-app-server work/codex-server/codex-code-mo
 zsh work/app-src/build.sh
 ```
 
-输出为 `outputs/筑水帮手.app` 和 `outputs/筑水帮手-macOS-arm64.dmg`。脚本采用本地 ad-hoc 签名；公开分发需另外配置 Developer ID 签名与 Apple 公证。
+脚本默认构建本机架构。加上 `MAC_ARCH=x86_64` 可构建 Intel 版，加上 `MAC_ARCH=arm64` 可构建 Apple Silicon 版。带版本和架构的 DMG 写入 `outputs/`。脚本采用本地 ad-hoc 签名；公开分发需另外配置 Developer ID 签名与 Apple 公证。
 
 ## 构建 Windows 客户端
 
@@ -84,10 +84,10 @@ cd work\windows-app
 构建流程运行回归测试，并在临时目录真实启动打包后的 EXE 完成离线自检，全部成功后生成：
 
 ```text
-work/windows-app/dist/Codex GLM/Codex GLM.exe
-work/windows-app/outputs/Codex-GLM-Windows-x64.zip
-work/windows-app/outputs/Zhushui-Windows-x64-v0.6.0-build43.zip
-work/windows-app/outputs/Zhushui-Windows-x64-v0.6.0-build43.zip.sha256
+work/windows-app/dist/筑手/筑手.exe
+work/windows-app/outputs/Zhushou-Windows-x64.zip
+work/windows-app/outputs/Zhushou-Windows-x64-v0.6.0-build56.zip
+work/windows-app/outputs/Zhushou-Windows-x64-v0.6.0-build56.zip.sha256
 ```
 
 使用者无需安装 Python 或 Codex CLI。分发时提供完整 ZIP，保留 EXE 旁的 `_internal` 文件夹。详细说明见 [README-Windows.md](work/windows-app/README-Windows.md) 和 [README-USER.txt](work/windows-app/README-USER.txt)。
