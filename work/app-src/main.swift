@@ -3122,11 +3122,30 @@ private final class ImageEditorView: NSView {
         color.action = #selector(colorChanged)
         color.isHidden = true
         color.widthAnchor.constraint(equalToConstant: 30).isActive = true
-        let toolbar = NSStackView(views: [close, full, NSView(), tools, color, undo, clear])
+        let toolbar = NSStackView(views: [tools, color, undo, clear])
         toolbar.spacing = 5
+        toolbar.edgeInsets = NSEdgeInsets(top: 6, left: 8, bottom: 6, right: 8)
+        toolbar.wantsLayer = true
+        toolbar.layer?.backgroundColor = DesktopTheme.navy.withAlphaComponent(0.94).cgColor
+        toolbar.layer?.cornerRadius = 10
+        toolbar.layer?.borderWidth = 1
+        toolbar.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
+        let windowControls = NSStackView(views: [close, full])
+        windowControls.orientation = .horizontal
+        windowControls.spacing = 8
+        windowControls.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(windowControls)
+        windowControls.topAnchor.constraint(equalTo: topAnchor, constant: 12).isActive = true
+        windowControls.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16).isActive = true
         quality.addItems(withTitles: ["1K", "2K", "4K", "8K"])
         quality.selectItem(withTitle: "1K")
-        let options = NSStackView(views: [NSTextField(labelWithString: "清晰度"),quality,NSTextField(labelWithString: "比例随原图")])
+        quality.widthAnchor.constraint(equalToConstant: 92).isActive = true
+        quality.setAccessibilityLabel("清晰度")
+        let qualityLabel = RoundedLabel("清晰度", color: NSColor.white.withAlphaComponent(0.78), size: 12, weight: .medium)
+        let options = NSStackView(views: [qualityLabel, quality])
+        options.orientation = .horizontal
+        options.alignment = .centerY
+        options.spacing = 10
         input.placeholderString = "描述你希望如何修改这张图…"
         input.setAccessibilityLabel("图片修改描述")
         input.cell?.isScrollable = true
@@ -3139,13 +3158,18 @@ private final class ImageEditorView: NSView {
         input.target = self
         input.action = #selector(submit)
         let composer = NSStackView(views: [input, generate])
-        let rows = NSStackView(views: [toolbar, canvas, options, composer, status])
+        canvas.addSubview(toolbar)
+        toolbar.translatesAutoresizingMaskIntoConstraints = false
+        toolbar.centerXAnchor.constraint(equalTo: canvas.centerXAnchor).isActive = true
+        toolbar.topAnchor.constraint(equalTo: canvas.topAnchor, constant: 14).isActive = true
+        toolbar.heightAnchor.constraint(greaterThanOrEqualToConstant: 34).isActive = true
+        let rows = NSStackView(views: [canvas, options, composer, status])
         rows.orientation = .vertical
         rows.alignment = .leading
         rows.spacing = 10
         rows.translatesAutoresizingMaskIntoConstraints = false
         addSubview(rows)
-        for item in [toolbar, canvas, composer, status] {
+        for item in [canvas, options, composer, status] {
             item.widthAnchor.constraint(equalTo: rows.widthAnchor).isActive = true
         }
         canvas.heightAnchor.constraint(greaterThanOrEqualToConstant: 160).isActive = true

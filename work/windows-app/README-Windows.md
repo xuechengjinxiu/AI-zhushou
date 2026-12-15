@@ -1,4 +1,4 @@
-当前发布：v0.7.0 · build66。内置生图skill及右侧图片编辑功能的使用说明见 README-USER.txt；共享代码也用于Ubuntu。
+当前发布：v0.7.0 · build67。内置生图skill及右侧图片编辑功能的使用说明见 README-USER.txt；共享代码也用于Ubuntu。
 
 # 筑手 Windows v0.6.0 · build61
 

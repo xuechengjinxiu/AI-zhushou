@@ -42,7 +42,7 @@ except ImportError:
 
 DEFAULT_MODEL = "glm-5.3-flash"
 APP_VERSION = "0.7.0"
-APP_BUILD = 66
+APP_BUILD = 67
 DEFAULT_MODEL_CONTEXT_WINDOW = 128_000
 DEFAULT_MODEL_AUTO_COMPACT_TOKEN_LIMIT = 112_000
 MAX_MODEL_CONTEXT_WINDOW = 2_000_000
@@ -469,36 +469,60 @@ class ImageEditor:
         editor_text = "#dae5f5" if sys.platform == "win32" else "#444444"
         self.frame = tk.Frame(owner.panes, bg=EDITOR_BG)
         self.frame.grid_columnconfigure(0, weight=1)
-        self.frame.grid_rowconfigure(3, weight=1)
+        self.frame.grid_rowconfigure(1, weight=1)
         self.marks, self.active, self.photo, self.image = [], None, None, None
         self.brush_color = "#ed4337"
-        top = tk.Frame(self.frame, bg=EDITOR_BG); top.grid(row=0, column=0, sticky="ew", padx=12, pady=12)
+        top = tk.Frame(self.frame, bg=EDITOR_BG)
+        top.grid(row=0, column=0, sticky="ew", padx=12, pady=(8, 0))
         tk.Button(top, text="×", font=(UI_FONT, 15), relief="flat", bg=EDITOR_BG, fg=editor_text,
                   command=self.close).pack(side="left")
         tk.Button(top, text="⛶", font=("Segoe UI Symbol", 14), relief="flat", bg=EDITOR_BG, fg=editor_text,
-                  command=lambda: owner.preview_image(path)).pack(side="left")
+                  command=lambda: owner.preview_image(path)).pack(side="left", padx=(5, 0))
         self.tool = tk.StringVar(value="涂抹")
+        controls = tk.Frame(self.frame, bg="#111a2d", highlightthickness=1,
+                            highlightbackground="#506184", bd=0)
+        controls.grid(row=2, column=0, sticky="n", pady=(10, 0))
         def choose():
             value = colorchooser.askcolor(self.brush_color, parent=owner.window)[1]
             if value:
                 self.brush_color = value
                 color.configure(bg=value)
-        controls = tk.Frame(top, bg=EDITOR_BG)
-        controls.pack(side="right")
-        color = tk.Button(controls, bg=self.brush_color, width=2, command=choose)
+        color = tk.Button(controls, bg=self.brush_color, activebackground=self.brush_color,
+                          width=2, relief="flat", command=choose)
         def tool_changed():
             if self.tool.get() == "画笔":
-                color.grid(row=0,column=3,padx=3)
+                color.grid(row=0, column=3, padx=(2, 7))
             else:
                 color.grid_remove()
         for index, title in enumerate(("框选", "涂抹", "画笔")):
             tk.Radiobutton(controls, text=title, value=title, variable=self.tool,
-                           indicatoron=False, relief="flat", padx=5, bg=EDITOR_BG, fg=editor_text,
-                           selectcolor=("#29416a" if sys.platform == "win32" else "#dae7fa"), command=tool_changed).grid(row=0,column=index)
-        ttk.Button(controls, text="撤销", width=4, command=self.undo).grid(row=0,column=4,padx=3)
-        ttk.Button(controls, text="清空", width=4, command=self.clear).grid(row=0,column=5)
+                           indicatoron=False, relief="flat", padx=9, pady=4,
+                           bg="#111a2d", fg=editor_text, activebackground="#293956",
+                           activeforeground="#ffffff", selectcolor="#30476a",
+                           command=tool_changed).grid(row=0, column=index, padx=2, pady=3)
+        ttk.Button(controls, text="↶", width=3, command=self.undo).grid(row=0, column=4, padx=(6, 1))
+        ttk.Button(controls, text="清空", width=5, command=self.clear).grid(row=0, column=5, padx=(1, 5))
         self.canvas = tk.Canvas(self.frame, bg=EDITOR_BG, highlightthickness=0, cursor="crosshair")
-        self.canvas.grid(row=3, column=0, sticky="nsew", padx=12, pady=8)
+        self.canvas.grid(row=1, column=0, sticky="nsew", padx=12, pady=(4, 0))
+        options = tk.Frame(self.frame, bg=EDITOR_BG)
+        options.grid(row=3, column=0, sticky="ew", padx=14, pady=(10, 0))
+        tk.Label(options, text="清晰度", bg=EDITOR_BG, fg="#d8e2f2",
+                 font=(UI_FONT, 10, "bold")).pack(side="left")
+        self.quality = tk.StringVar(value="1K")
+        ttk.Combobox(options, values=("1K", "2K", "4K", "8K"), textvariable=self.quality,
+                     state="readonly", width=7).pack(side="left", padx=(10, 0))
+        tk.Label(self.frame, text="描述修改内容", bg=EDITOR_BG, fg="#d8e2f2",
+                 anchor="w", font=(UI_FONT, 10, "bold")).grid(row=4, column=0, sticky="ew", padx=14, pady=(12, 4))
+        composer = tk.Frame(self.frame, bg=EDITOR_BG)
+        composer.grid(row=5, column=0, sticky="ew", padx=12, pady=(0, 10))
+        composer.grid_columnconfigure(0, weight=1)
+        self.prompt = tk.Text(composer, height=1, wrap="word", font=(UI_FONT, 11), relief="solid", bd=1)
+        if sys.platform == "win32":
+            self.prompt.configure(bg=COMPOSER_BG, fg=editor_text, insertbackground=editor_text)
+        self.prompt.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        ttk.Button(composer, text="生成修改", command=self.submit).grid(row=0, column=1)
+        self.status = tk.Label(self.frame, text="", bg=EDITOR_BG, fg=editor_text,
+                               wraplength=360, justify="left")
         self.canvas.bind("<Configure>", lambda _: self.render())
         theme_background(self.frame, self.frame, self.canvas)
         self.canvas.bind("<Button-1>", self.begin)
@@ -531,7 +555,7 @@ class ImageEditor:
 
     def show_status(self, message):
         self.status.configure(text=message)
-        self.status.grid(row=8, column=0, sticky="ew", padx=12, pady=5)
+        self.status.grid(row=6, column=0, sticky="ew", padx=12, pady=5)
 
     def point(self, event):
         x, y, w, h = self.rect
@@ -586,6 +610,7 @@ class ImageEditor:
         x, y = (self.canvas.winfo_width()-fitted.width)/2,(self.canvas.winfo_height()-fitted.height)/2
         self.rect = (x,y,fitted.width,fitted.height)
         self.canvas.delete("artwork"); self.canvas.create_image(x,y,anchor="nw",image=self.photo,tags="artwork")
+        self.canvas.tag_lower("artwork")
 
     def export(self):
         from PIL import Image
