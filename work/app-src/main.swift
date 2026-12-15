@@ -3,6 +3,7 @@ import Darwin
 import Foundation
 import PDFKit
 import CryptoKit
+import ImageIO
 import UniformTypeIdentifiers
 
 // MARK: - Small JSON helpers
@@ -35,12 +36,25 @@ private func canonicalHistoryWorkspace(_ path: String?) -> String {
     return URL(fileURLWithPath: path).standardizedFileURL.path
 }
 
+private let defaultModel = "gpt-6.1-sol"
 private let availableModels: [(id: String, title: String)] = [
-    ("glm-5.3-flash", "GLM 5.3 Flash"),
+    (defaultModel, "GPT 6.1 Sol"),
     ("gpt-5.6-sol", "GPT 5.6 Sol"),
-    ("gpt-6-astra", "GPT 6 Astra"),
-    ("gpt-6.1-sol", "GPT 6.1 Sol")
+    ("gpt-6-astra", "GPT 6 Astra")
 ]
+
+private func restoreSelectedModel(from defaults: UserDefaults) -> String {
+    let key = "selectedModel"
+    if !defaults.bool(forKey: "didMigrateDefaultModel") {
+        if defaults.string(forKey: key) == "glm-5.3-flash" {
+            defaults.set(defaultModel, forKey: key)
+        }
+        defaults.set(true, forKey: "didMigrateDefaultModel")
+    }
+    guard let saved = defaults.string(forKey: key), !saved.isEmpty,
+          !saved.contains(where: { $0.isWhitespace }) else { return defaultModel }
+    return saved
+}
 
 private let defaultAPIOrigin = "https://toapis.cn"
 private let reasoningEffortOptions: [(id: String, title: String)] = [("low", "低"), ("medium", "中"), ("high", "高"), ("xhigh", "极高")]
@@ -147,15 +161,112 @@ private func localImageURL(path: String?, workspace: URL?) -> URL? {
     return workspace.map { archivedImageURL($0.appendingPathComponent(expanded).standardizedFileURL) }
 }
 
-private func imageThumbnailSize(_ image: NSImage?) -> NSSize {
-    let original = image?.size ?? NSSize(width: 320, height: 200)
-    guard original.width > 0, original.height > 0 else {
-        return NSSize(width: 320, height: 200)
+// Rows share the same bounded pixel data. AppKit receives the decoded thumbnail on the main queue.
+private final class ImageThumbnails {
+    static let shared = ImageThumbnails()
+
+    private let sizes = NSCache<NSURL, NSValue>()
+    private let cache = NSCache<NSURL, NSImage>()
+    private let queue = DispatchQueue(label: "cn.codexglm.thumbnails", qos: .userInitiated)
+    private var pending: [URL: [(NSImage?) -> Void]] = [:]
+
+    private init() {
+        sizes.countLimit = 256
+        cache.totalCostLimit = 48 * 1024 * 1024
+        cache.countLimit = 96
     }
-    let maxSize = NSSize(width: 360, height: 280)
-    let scale = min(1, maxSize.width / original.width, maxSize.height / original.height)
-    return NSSize(width: max(1, original.width * scale),
-                  height: max(1, original.height * scale))
+
+    func displaySize(for url: URL) -> NSSize? {
+        if let size = sizes.object(forKey: url as NSURL) { return size.sizeValue }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? CGFloat,
+              let height = properties[kCGImagePropertyPixelHeight] as? CGFloat,
+              width > 0, height > 0 else { return nil }
+        let orientation = properties[kCGImagePropertyOrientation] as? Int ?? 1
+        let rotated = (5...8).contains(orientation)
+        let original = rotated ? NSSize(width: height, height: width) : NSSize(width: width, height: height)
+        let scale = min(1, 360 / original.width, 280 / original.height)
+        let size = NSSize(width: max(1, original.width * scale), height: max(1, original.height * scale))
+        sizes.setObject(NSValue(size: size), forKey: url as NSURL)
+        return size
+    }
+
+    func load(_ url: URL, size: NSSize, completion: @escaping (NSImage?) -> Void) {
+        if let image = cache.object(forKey: url as NSURL) {
+            completion(image)
+            return
+        }
+        if pending[url] != nil {
+            pending[url, default: []].append(completion)
+            return
+        }
+        pending[url] = [completion]
+        let pixels = Int(ceil(2 * max(size.width, size.height)))
+        queue.async {
+            let image = autoreleasepool { () -> CGImage? in
+                guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+                return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceThumbnailMaxPixelSize: pixels
+                ] as CFDictionary)
+            }
+            DispatchQueue.main.async {
+                let thumbnail = image.map { NSImage(cgImage: $0, size: size) }
+                if let image, let thumbnail {
+                    self.cache.setObject(thumbnail, forKey: url as NSURL, cost: image.bytesPerRow * image.height)
+                }
+                self.pending.removeValue(forKey: url)?.forEach { $0(thumbnail) }
+            }
+        }
+    }
+}
+
+private func addImageThumbnail(_ url: URL, to stack: NSStackView, target: AnyObject, action: Selector) {
+    let thumbnailer = ImageThumbnails.shared
+    func showMissingImage(in stack: NSStackView) {
+        let missing = NSTextField(wrappingLabelWithString: "图片文件已失效，无法恢复原图：" + url.lastPathComponent)
+        missing.textColor = .secondaryLabelColor
+        missing.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(missing)
+        missing.widthAnchor.constraint(lessThanOrEqualToConstant: 360).isActive = true
+        missing.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor).isActive = true
+    }
+
+    guard let size = thumbnailer.displaySize(for: url) else {
+        showMissingImage(in: stack)
+        return
+    }
+
+    let imageView = NSImageView()
+    imageView.imageScaling = .scaleProportionallyUpOrDown
+    imageView.imageFrameStyle = .none
+    imageView.toolTip = url.path
+    imageView.setAccessibilityLabel("图片：" + url.lastPathComponent)
+    imageView.translatesAutoresizingMaskIntoConstraints = false
+    imageView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    imageView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+    stack.addArrangedSubview(imageView)
+    let preferredWidth = imageView.widthAnchor.constraint(equalToConstant: size.width)
+    preferredWidth.priority = .defaultHigh
+    NSLayoutConstraint.activate([
+        preferredWidth,
+        imageView.widthAnchor.constraint(lessThanOrEqualToConstant: size.width),
+        imageView.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor),
+        imageView.heightAnchor.constraint(equalTo: imageView.widthAnchor, multiplier: size.height / size.width)
+    ])
+    imageView.addGestureRecognizer(NSClickGestureRecognizer(target: target, action: action))
+    thumbnailer.load(url, size: size) { [weak stack, weak imageView] image in
+        guard let stack, let imageView else { return }
+        if let image {
+            imageView.image = image
+        } else {
+            imageView.removeFromSuperview()
+            showMissingImage(in: stack)
+        }
+    }
 }
 
 final class AttachmentTextView: NSTextView {
@@ -235,7 +346,7 @@ final class AttachmentCardView: NSBox {
         titlePosition = .noTitle
         boxType = .custom
         borderType = .noBorder
-        fillColor = NSColor(calibratedWhite: 0.075, alpha: 1)
+        fillColor = DesktopTheme.surface
         cornerRadius = 7
         contentViewMargins = NSSize(width: 9, height: 7)
         translatesAutoresizingMaskIntoConstraints = false
@@ -293,6 +404,50 @@ final class FlippedDocumentView: NSView {
     override var isFlipped: Bool { true }
 }
 
+private final class ConversationScrollView: NSScrollView {
+    private var scheduledScroll: DispatchWorkItem?
+
+    override func scrollWheel(with event: NSEvent) {
+        cancelScheduledScroll()
+        super.scrollWheel(with: event)
+    }
+
+    @objc func cancelScheduledScroll() {
+        scheduledScroll?.cancel()
+        scheduledScroll = nil
+    }
+
+    func scheduleScroll(_ nextOrigin: @escaping (NSView, NSClipView) -> NSPoint?) {
+        guard scheduledScroll == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.scheduledScroll = nil
+            self.superview?.layoutSubtreeIfNeeded()
+            guard let document = self.documentView,
+                  let origin = nextOrigin(document, self.contentView) else { return }
+            self.contentView.scroll(to: origin)
+            self.reflectScrolledClipView(self.contentView)
+        }
+        scheduledScroll = work
+        RunLoop.main.perform(inModes: [.common]) {
+            if !work.isCancelled { work.perform() }
+        }
+    }
+
+    func preserveAnchor(in stack: NSStackView) {
+        guard scheduledScroll == nil, let document = documentView else { return }
+        let top = contentView.bounds.minY
+        guard let row = stack.arrangedSubviews.first(where: {
+            $0.convert($0.bounds, to: document).maxY > top
+        }) else { return }
+        let offset = top - row.convert(row.bounds, to: document).minY
+        scheduleScroll { [weak row] document, clip in
+            guard let row, row.superview != nil else { return nil }
+            return NSPoint(x: clip.bounds.minX, y: row.convert(row.bounds, to: document).minY + offset)
+        }
+    }
+}
+
 private func stringValue(_ value: Any?) -> String? {
     if let value = value as? String { return value }
     if let value = value as? NSNumber { return value.stringValue }
@@ -307,6 +462,78 @@ private func prettyJSON(_ value: Any?) -> String {
         return String(describing: value ?? "")
     }
     return text
+}
+
+struct ContextWindowSettings: Codable, Equatable {
+    static let defaults = ContextWindowSettings(modelContextWindow: 128_000,
+                                                modelAutoCompactTokenLimit: 112_000,
+                                                modelContextLimits: [:])
+    static let maximumSupportedWindow = 2_000_000
+
+    let modelContextWindow: Int
+    let modelAutoCompactTokenLimit: Int
+    let modelContextLimits: [String: Int]
+
+    enum CodingKeys: String, CodingKey {
+        case modelContextWindow = "model_context_window"
+        case modelAutoCompactTokenLimit = "model_auto_compact_token_limit"
+        case modelContextLimits = "model_context_limits"
+    }
+
+    init(modelContextWindow: Int, modelAutoCompactTokenLimit: Int, modelContextLimits: [String: Int] = [:]) {
+        self.modelContextWindow = modelContextWindow
+        self.modelAutoCompactTokenLimit = modelAutoCompactTokenLimit
+        self.modelContextLimits = modelContextLimits
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        modelContextWindow = try container.decode(Int.self, forKey: .modelContextWindow)
+        modelAutoCompactTokenLimit = try container.decode(Int.self, forKey: .modelAutoCompactTokenLimit)
+        modelContextLimits = try container.decodeIfPresent([String: Int].self, forKey: .modelContextLimits) ?? [:]
+    }
+
+    func validate(for model: String) throws {
+        guard (1_024...Self.maximumSupportedWindow).contains(modelContextWindow) else {
+            throw NSError(domain: "筑手上下文配置", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "model_context_window 必须在 1024 到 2000000 之间"])
+        }
+        guard modelAutoCompactTokenLimit > 0,
+              modelAutoCompactTokenLimit < modelContextWindow else {
+            throw NSError(domain: "筑手上下文配置", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "model_auto_compact_token_limit 必须大于 0 且小于 model_context_window"])
+        }
+        if let modelLimit = modelContextLimits[model] {
+            guard (1_024...Self.maximumSupportedWindow).contains(modelLimit),
+                  modelContextWindow <= modelLimit,
+                  modelAutoCompactTokenLimit < modelLimit else {
+                throw NSError(domain: "筑手上下文配置", code: 3,
+                              userInfo: [NSLocalizedDescriptionKey: "当前模型 \(model) 的上下文上限为 \(modelLimit)，配置窗口不能超过它，压缩阈值必须更小"])
+            }
+        }
+    }
+}
+
+final class ContextWindowSettingsStore {
+    private let fileURL: URL
+
+    init(directory: URL) {
+        fileURL = directory.appendingPathComponent("context-settings.json")
+    }
+
+    func read(for model: String) throws -> ContextWindowSettings {
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        if !FileManager.default.fileExists(atPath: fileURL.path) {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(ContextWindowSettings.defaults).write(to: fileURL, options: .atomic)
+        }
+        let data = try Data(contentsOf: fileURL)
+        let settings = try JSONDecoder().decode(ContextWindowSettings.self, from: data)
+        try settings.validate(for: model)
+        return settings
+    }
 }
 
 // MARK: - Local API settings
@@ -366,6 +593,7 @@ protocol AppServerClientDelegate: AnyObject {
     func appServerDidBeginTurn()
     func appServerDidCompleteTurn(_ status: String)
     func appServerDidUpdateConnection(_ message: String)
+    func appServerDidStartAgentMessage()
     func appServerDidReceiveAgentDelta(_ delta: String)
     func appServerDidReceiveReasoningSummary(_ delta: String)
     func appServerDidReceiveActivity(_ title: String, detail: String?, isError: Bool)
@@ -376,250 +604,218 @@ protocol AppServerClientDelegate: AnyObject {
 
 // MARK: - ToAPIs image generation
 
+private let imageAspectRatios = ["1:1", "1:4", "4:1", "1:8", "8:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"]
+private func closestImageRatio(_ width: Double, _ height: Double) -> String {
+    imageAspectRatios.min { a, b in
+        func distance(_ value: String) -> Double {
+            let parts = value.split(separator: ":").compactMap { Double($0) }
+            return abs(log((width / height) / (parts[0] / parts[1])))
+        }
+        return distance(a) < distance(b)
+    } ?? "1:1"
+}
+
+// Separate image credentials use the same owner-only store as chat API settings.
+private func imageProviderStore() -> LocalAPISettingsStore {
+    let root = FileManager.default.urls(for: .applicationSupportDirectory,in: .userDomainMask)[0]
+        .appendingPathComponent("CodexGLM/ImageAPI",isDirectory: true)
+    return LocalAPISettingsStore(directory: root)
+}
+private func imageProviderKey(fallback: String) -> String {
+    imageProviderStore().read()?.apiKey ?? fallback
+}
 final class ImageGenerationService {
     private let session: URLSession
-
-    init(session: URLSession = .shared) {
-        self.session = session
-    }
-
-    func generate(arguments: JSON,
-                  apiKey: String,
-                  apiOrigin: String,
-                  outputRoot: URL,
-                  progress: @escaping (String, String?) -> Void,
-                  completion: @escaping (Result<URL, Error>) -> Void) {
-        guard let prompt = stringValue(arguments["prompt"])?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !prompt.isEmpty else {
-            completion(.failure(ImageError("缺少必填参数 prompt")))
-            return
-        }
-
-        let allowedModels = [
-            "gpt-image-2.5-flare",
-            "gpt-image-2.5-sunburst",
-            "gpt-image-2.5-flare-official",
-            "gpt-image-2.5-sunburst-official"
-        ]
-        let requestedModel = stringValue(arguments["model"]) ?? allowedModels[0]
-        let model = allowedModels.contains(requestedModel) ? requestedModel : allowedModels[0]
-        let allowedSizes = ["1:1", "3:2", "2:3", "4:3", "3:4", "5:4", "4:5", "16:9", "9:16", "21:9"]
-        let requestedSize = stringValue(arguments["size"]) ?? "1:1"
-        let size = allowedSizes.contains(requestedSize) ? requestedSize : "1:1"
-        let requestedResolution = (stringValue(arguments["resolution"]) ?? "1K").uppercased()
-        let resolution = ["1K", "2K", "4K"].contains(requestedResolution) ? requestedResolution : "1K"
-
-        var body: JSON = [
-            "model": model,
-            "prompt": prompt,
-            "quality": "high",
-            "size": size,
-            "resolution": resolution,
-            "n": 1
-        ]
-        if stringValue(arguments["background"]) == "transparent" {
-            body["background"] = "transparent"
-        }
-
-        submit(body: body,
-               model: model,
-               fallbackModel: model.hasSuffix("-official") ? nil : "\(model)-official",
-               apiKey: apiKey,
-               apiOrigin: apiOrigin,
-               outputRoot: outputRoot,
-               progress: progress,
-               completion: completion)
-    }
-
-    private func submit(body: JSON,
-                        model: String,
-                        fallbackModel: String?,
-                        apiKey: String,
-                        apiOrigin: String,
-                        outputRoot: URL,
-                        progress: @escaping (String, String?) -> Void,
-                        completion: @escaping (Result<URL, Error>) -> Void) {
-        guard let endpoint = URL(string: apiOrigin)?.appendingPathComponent("v1/images/generations") else {
-            completion(.failure(ImageError("图片接口地址无效")))
-            return
-        }
-        var request = URLRequest(url: endpoint)
-        request.httpMethod = "POST"
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = 30
-        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        let size = stringValue(body["size"]) ?? "1:1"
-        let resolution = stringValue(body["resolution"]) ?? "1K"
-        progress("正在提交图片任务", "\(model) · \(size) · \(resolution)")
-
-        requestJSON(request) { [weak self] result in
-            guard let self else { return }
-            switch result {
-            case .failure(let error):
-                if let fallbackModel {
-                    var fallbackBody = body
-                    fallbackBody["model"] = fallbackModel
-                    progress("普通版暂不可用，切换官方版", "\(model) → \(fallbackModel)")
-                    self.submit(body: fallbackBody,
-                                model: fallbackModel,
-                                fallbackModel: nil,
-                                apiKey: apiKey,
-                                apiOrigin: apiOrigin,
-                                outputRoot: outputRoot,
-                                progress: progress,
-                                completion: completion)
-                } else {
-                    completion(.failure(error))
-                }
-            case .success(let response):
-                guard let taskID = stringValue(response["id"]), !taskID.isEmpty else {
-                    completion(.failure(ImageError("图片接口没有返回任务 ID")))
-                    return
-                }
-                progress("图片任务已创建", "任务 ID：\(taskID)")
-                self.poll(taskID: taskID,
-                          apiKey: apiKey,
-                          endpoint: endpoint,
-                          outputRoot: outputRoot,
-                          deadline: Date().addingTimeInterval(120),
-                          progress: progress,
-                          completion: completion)
-            }
-        }
-    }
-
-    private func poll(taskID: String,
-                      apiKey: String,
-                      endpoint: URL,
-                      outputRoot: URL,
-                      deadline: Date,
-                      progress: @escaping (String, String?) -> Void,
-                      completion: @escaping (Result<URL, Error>) -> Void) {
-        guard Date() < deadline else {
-            completion(.failure(ImageError("图片生成等待超时，请稍后重试")))
-            return
-        }
-        let url = endpoint.appendingPathComponent(taskID)
-        var request = URLRequest(url: url)
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        request.timeoutInterval = 30
-
-        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { [weak self] in
-            guard let self else { return }
-            self.requestJSON(request) { result in
-                switch result {
-                case .failure(let error):
-                    completion(.failure(error))
-                case .success(let response):
-                    let status = stringValue(response["status"]) ?? "unknown"
-                    if status == "completed" {
-                        guard let result = response["result"] as? JSON,
-                              let data = result["data"] as? [JSON],
-                              let first = data.first,
-                              let remote = stringValue(first["url"]),
-                              let remoteURL = URL(string: remote) else {
-                            completion(.failure(ImageError("图片任务已完成，但没有返回图片 URL")))
-                            return
-                        }
-                        progress("图片生成完成", "正在保存到本地")
-                        self.download(remoteURL, outputRoot: outputRoot, completion: completion)
-                    } else if status == "failed" {
-                        let error = response["error"] as? JSON
-                        let message = stringValue(error?["message"]) ?? stringValue(error?["code"]) ?? "图片生成失败"
-                        completion(.failure(ImageError(message)))
-                    } else {
-                        let percent = stringValue(response["progress"]) ?? "等待中"
-                        progress("图片正在生成", "进度：\(percent)%")
-                        self.poll(taskID: taskID,
-                                  apiKey: apiKey,
-                                  endpoint: endpoint,
-                                  outputRoot: outputRoot,
-                                  deadline: deadline,
-                                  progress: progress,
-                                  completion: completion)
-                    }
-                }
-            }
-        }
-    }
-
-    private func download(_ remoteURL: URL,
-                          outputRoot: URL,
-                          completion: @escaping (Result<URL, Error>) -> Void) {
-        session.downloadTask(with: remoteURL) { temporaryURL, response, error in
-            if let error {
-                completion(.failure(error))
-                return
-            }
-            guard let temporaryURL else {
-                completion(.failure(ImageError("图片下载没有返回文件")))
-                return
-            }
-            do {
-                let directory = outputRoot
-                    .appendingPathComponent(".codex-glm", isDirectory: true)
-                    .appendingPathComponent("generated-images", isDirectory: true)
-                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                let ext = Self.fileExtension(response: response, remoteURL: remoteURL)
-                let formatter = DateFormatter()
-                formatter.dateFormat = "yyyyMMdd-HHmmss"
-                let suffix = UUID().uuidString.prefix(8).lowercased()
-                let destination = directory.appendingPathComponent("image-\(formatter.string(from: Date()))-\(suffix).\(ext)")
-                try FileManager.default.moveItem(at: temporaryURL, to: destination)
-                completion(.success(destination))
-            } catch {
-                completion(.failure(error))
-            }
-        }.resume()
-    }
-
-    private func requestJSON(_ request: URLRequest, completion: @escaping (Result<JSON, Error>) -> Void) {
-        session.dataTask(with: request) { data, response, error in
-            if let error {
-                completion(.failure(error))
-                return
-            }
-            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
-            guard let data,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? JSON else {
-                completion(.failure(ImageError("图片接口返回了无法解析的响应（HTTP \(statusCode)）")))
-                return
-            }
-            guard (200..<300).contains(statusCode) else {
-                let error = json["error"] as? JSON
-                let message = stringValue(error?["message"])
-                    ?? stringValue(json["message"])
-                    ?? "图片接口请求失败（HTTP \(statusCode)）"
-                completion(.failure(ImageError(message)))
-                return
-            }
-            completion(.success(json))
-        }.resume()
-    }
-
-    private static func fileExtension(response: URLResponse?, remoteURL: URL) -> String {
-        switch response?.mimeType?.lowercased() {
-        case "image/jpeg": return "jpg"
-        case "image/webp": return "webp"
-        case "image/gif": return "gif"
-        default:
-            let ext = remoteURL.pathExtension.lowercased()
-            return ["png", "jpg", "jpeg", "webp", "gif"].contains(ext) ? ext : "png"
-        }
-    }
-
-    private struct ImageError: LocalizedError {
+    init(session: URLSession = .shared) { self.session = session }
+    struct ImageError: LocalizedError {
         let message: String
         init(_ message: String) { self.message = message }
         var errorDescription: String? { message }
+    }
+    func generate(arguments: JSON, apiKey: String, apiOrigin: String, outputRoot: URL,
+                  progress: @escaping (String, String?) -> Void,
+                  completion: @escaping (Result<[URL], Error>) -> Void) {
+        let reportProgress = progress, deliverResult = completion
+        let progress: (String, String?) -> Void = { title, detail in DispatchQueue.main.async { reportProgress(title, detail) } }
+        let completion: (Result<[URL], Error>) -> Void = { result in DispatchQueue.main.async { deliverResult(result) } }
+        var arguments = arguments
+        if let prompt = arguments["prompt"] as? String, let data = prompt.data(using: .utf8),
+           let envelope = try? JSONSerialization.jsonObject(with: data) as? JSON,
+           envelope["prompt"] is String, envelope["image_paths"] is [String] {
+            arguments.merge(envelope) { _, new in new }
+        }
+        Task {
+            do {
+                let key = imageProviderKey(fallback: apiKey)
+                guard !key.isEmpty else { throw ImageError("请在 ImageAPI/api-settings.plist 中填写 apiKey") }
+                let prompt = (arguments["prompt"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !prompt.isEmpty else { throw ImageError("请填写图片描述") }
+                let inputDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("zhushou-image-" + UUID().uuidString)
+                defer { try? FileManager.default.removeItem(at: inputDirectory) }
+                let prepared = try normalizeInputs(arguments["image_paths"] as? [String] ?? [], maskPath: arguments["mask_path"] as? String, directory: inputDirectory)
+                let paths = prepared.0
+                var references = arguments["image_urls"] as? [String] ?? []
+                let maskPath = prepared.1
+                let maskRemote = arguments["mask_url"] as? String
+                guard references.count + paths.count <= ((maskPath != nil || maskRemote != nil) ? 13 : 14) else {
+                    throw ImageError("参考图最多 14 张；局部修改最多 13 张")
+                }
+                let endpoint = URL(string: defaultAPIOrigin)!.appendingPathComponent("v1/images/generations")
+                var size = arguments["size"] as? String ?? "auto"
+                if !imageAspectRatios.contains(size) { size = "auto" }
+                if size == "auto", let path = paths.first,
+                   let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+                   let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                   let width = properties[kCGImagePropertyPixelWidth] as? Double,
+                   let height = properties[kCGImagePropertyPixelHeight] as? Double {
+                    let rotated = (5...8).contains(properties[kCGImagePropertyOrientation] as? Int ?? 1)
+                    size = closestImageRatio(rotated ? height : width, rotated ? width : height)
+                }
+                for path in paths {
+                    progress("正在上传参考图", URL(fileURLWithPath: path).lastPathComponent)
+                    references.append(try await upload(URL(fileURLWithPath: path), key: key))
+                }
+                let quality = (arguments["quality"] as? String ?? arguments["resolution"] as? String ?? "1K").uppercased()
+                guard ["1K", "2K", "4K", "8K"].contains(quality) else { throw ImageError("清晰度需为1K、2K、4K或8K") }
+                var body: JSON = ["model": "gemini-nano-banana-3-official", "prompt": prompt,
+                    "quality": quality, "size": size, "n": 1]
+                if !references.isEmpty { body["image_urls"] = references }
+                if let maskPath { body["mask_url"] = try await upload(URL(fileURLWithPath: maskPath), key: key) }
+                else if let maskRemote { body["mask_url"] = maskRemote }
+                if body["mask_url"] != nil && references.isEmpty { throw ImageError("局部修改需要原图") }
+                if let background = arguments["background"] as? String, ["transparent", "opaque", "auto"].contains(background) { body["background"] = background }
+                progress("正在提交生图任务", "Gemini Nano Banana 3 · \(size) · \(body["quality"]!)")
+                let submitted = try await request(endpoint, key: key, body: body)
+                guard let id = submitted["id"] as? String else { throw ImageError("接口未返回任务 ID") }
+                let deadline = Date().addingTimeInterval(600)
+                var result = submitted
+                while Date() < deadline {
+                    let status = result["status"] as? String ?? "queued"
+                    if status == "completed" { break }
+                    if ["failed", "cancelled"].contains(status) {
+                        throw ImageError((result["error"] as? JSON)?["message"] as? String ?? "生图任务失败")
+                    }
+                    progress("图片正在生成", "进度：\(result["progress"] ?? 0)%")
+                    try await Task.sleep(nanoseconds: UInt64(Double.random(in: 5...7) * 1_000_000_000))
+                    result = try await request(endpoint.appendingPathComponent(id), key: key)
+                }
+                guard result["status"] as? String == "completed" else { throw ImageError("等待超过 10 分钟，任务 ID：\(id)，请稍后查询，避免重复提交") }
+                let data = (result["result"] as? JSON)?["data"] as? [JSON] ?? []
+                var files: [URL] = []
+                let directory = outputRoot.appendingPathComponent(".codex-glm/generated-images")
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                for entry in data {
+                    guard let address = entry["url"] as? String, let url = URL(string: address),
+                          ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { continue }
+                    let (bytes, response) = try await session.data(from: url)
+                    guard let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode),
+                          CGImageSourceCreateWithData(bytes as CFData, nil) != nil else { throw ImageError("生成结果下载失败或不是有效图片") }
+                    let ext = response.mimeType == "image/jpeg" ? "jpg" : response.mimeType == "image/webp" ? "webp" : "png"
+                    let file = directory.appendingPathComponent("image-\(UUID().uuidString).\(ext)")
+                    try bytes.write(to: file, options: .atomic); files.append(file)
+                }
+                guard !files.isEmpty else { throw ImageError("任务完成但没有返回有效图片") }
+                completion(.success(files))
+            } catch { completion(.failure(error)) }
+        }
+    }
+    private func request(_ url: URL, key: String, body: JSON? = nil) async throws -> JSON {
+        var req = URLRequest(url: url); req.timeoutInterval = 90
+        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        if let body { req.httpMethod = "POST"; req.setValue("application/json", forHTTPHeaderField: "Content-Type"); req.httpBody = try JSONSerialization.data(withJSONObject: body) }
+        for attempt in 0..<5 {
+            let (data, response) = try await session.data(for: req)
+            let http = response as? HTTPURLResponse
+            if http?.statusCode == 429, attempt < 4 {
+                let delay = min(60, max(5, Double(http?.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 10))
+                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)); continue
+            }
+            return try decode(data, response)
+        }
+        throw ImageError("图片接口繁忙，请稍后重试")
+    }
+    private func decode(_ data: Data, _ response: URLResponse) throws -> JSON {
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? JSON else { throw ImageError("图片接口响应无效（HTTP \(status)）") }
+        guard (200..<300).contains(status) else { throw ImageError((json["error"] as? JSON)?["message"] as? String ?? json["message"] as? String ?? "图片接口 HTTP \(status)") }
+        return json
+    }
+    private func normalizeInputs(_ paths: [String], maskPath: String?, directory: URL) throws -> ([String], String?) {
+        guard paths.count <= (maskPath == nil ? 14 : 13) else { throw ImageError("参考图过多") }
+        func read(_ path: String) throws -> CGImage {
+            guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+                  let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 16384] as CFDictionary) else {
+                throw ImageError("无法读取参考图：" + URL(fileURLWithPath: path).lastPathComponent)
+            }
+            return image
+        }
+        var mask: CGImage?
+        if let maskPath {
+            guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: maskPath) as CFURL, nil),
+                  CGImageSourceGetType(source) as String? == UTType.png.identifier else { throw ImageError("遮罩必须为 PNG") }
+            mask = try read(maskPath)
+            guard !paths.isEmpty else { throw ImageError("本地遮罩编辑需要本地原图") }
+        }
+        try FileManager.default.createDirectory(at: directory,withIntermediateDirectories: true)
+        func write(_ image: CGImage, width: Int, height: Int, binary: Bool, name: String) throws -> String {
+            let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil,pixelsWide: width,pixelsHigh: height,bitsPerSample: 8,samplesPerPixel: 4,hasAlpha: true,isPlanar: false,colorSpaceName: .deviceRGB,bytesPerRow: 0,bitsPerPixel: 0)!
+            let ctx = NSGraphicsContext(bitmapImageRep: bitmap)!.cgContext
+            ctx.interpolationQuality = binary ? .none : .high
+            ctx.draw(image,in: CGRect(x: 0,y: 0,width: width,height: height))
+            if binary {
+                var white = false
+                for y in 0..<height { for x in 0..<width {
+                    let pixel = bitmap.bitmapData!.advanced(by: y * bitmap.bytesPerRow + x * 4)
+                    let value: UInt8 = (Int(pixel[0]) + Int(pixel[1]) + Int(pixel[2])) / 3 > 127 ? 255 : 0
+                    pixel[0] = value; pixel[1] = value; pixel[2] = value; pixel[3] = 255
+                    if value == 255 { white = true }
+                } }
+                guard white else { throw ImageError("遮罩为空，请先标注修改区域") }
+            }
+            let file = directory.appendingPathComponent(name + ".png")
+            guard let data = bitmap.representation(using: .png,properties: [:]),data.count <= 20*1024*1024 else { throw ImageError("单张参考图不能超过20 MB") }
+            try data.write(to: file); return file.path
+        }
+        var normalized: [String] = [], savedMask: String?
+        for (index,path) in paths.enumerated() {
+            let image = try read(path)
+            var width = image.width, height = image.height
+            if index == 0, let mask {
+                guard image.width == mask.width && image.height == mask.height else { throw ImageError("遮罩与方向校正后的原图尺寸不一致") }
+                let ratio = Double(width)/Double(height)
+                guard ratio >= 0.125,ratio <= 8 else { throw ImageError("原图比例需在1:8到8:1之间") }
+                let area = Double(width)*Double(height), scale = sqrt(min(2048*2048,max(512*512,area))/area)
+                width = max(1,Int(Double(width)*scale)); height = max(1,Int(Double(height)*scale))
+                savedMask = try write(mask,width: width,height: height,binary: true,name: "mask")
+            }
+            normalized.append(try write(image,width: width,height: height,binary: false,name: "reference-\(index)"))
+        }
+        return (normalized,savedMask)
+    }
+    private func upload(_ file: URL, key: String) async throws -> String {
+        let bytes = try Data(contentsOf: file)
+        guard bytes.count <= 20 * 1024 * 1024 else { throw ImageError("单张参考图不能超过 20 MB") }
+        let boundary = UUID().uuidString
+        let mime = file.pathExtension.lowercased() == "png" ? "image/png" : file.pathExtension.lowercased() == "webp" ? "image/webp" : "image/jpeg"
+        var body = Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"image.\(file.pathExtension)\"\r\nContent-Type: \(mime)\r\n\r\n".utf8)
+        body.append(bytes); body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        var req = URLRequest(url: URL(string: defaultAPIOrigin + "/v1/uploads/images")!)
+        req.httpMethod = "POST"; req.timeoutInterval = 90; req.httpBody = body
+        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        let (data, response) = try await session.data(for: req)
+        let json = try decode(data, response)
+        guard let url = json["url"] as? String ?? (json["data"] as? JSON)?["url"] as? String,
+              let parsed = URL(string: url), ["https", "http"].contains(parsed.scheme ?? "") else { throw ImageError("上传接口未返回图片 URL") }
+        return url
     }
 }
 
 // Shared question format for the native request and the default-mode dynamic tool.
 private let userQuestionInstructions = "当缺少会显著影响结果的信息、偏好或范围且无法从上下文推断时，优先调用 ask_user 工具向用户提问；如果没有该工具而提供了 request_user_input，则使用后者。每次 1 到 3 个简短问题，尽量给出 2 到 3 个清晰选项，并允许自由输入。常规实现细节自行决定，不要反复询问已回答的问题。收到回答后继续原任务；跳过表示用户未提供答案，不代表批准或同意。"
 private let desktopAgentInstructions = userQuestionInstructions + "\n" + """
-当用户要求生成、绘制或创作图片时，调用 generate_image 工具。工具会将成品保存到当前工作区并返回绝对路径。不要用代码或 SVG 替代用户明确要求的图片生成。
+内置生图 skill：当用户要求生成、绘制、创作或修改图片时，调用 generate_image 工具。使用 Gemini Nano Banana 3 Official，图生图必须通过 image_paths 传入附件或原图的绝对路径（最多14张），局部编辑传入同尺寸的黑白 PNG mask_path，白色修改黑色保留。默认 quality=1K，size=auto 自动匹配原图最接近比例；用户明确指定时遵循其要求。若旧会话工具schema没有image_paths等参数，把完整参数JSON编码成prompt字符串，客户端会解析。工具会将成品保存到当前工作区并返回绝对路径。不要用代码或 SVG 替代用户明确要求的图片生成。
 用户可以通过附件发送本地文件或文件夹。图片和音频会作为专用输入提供；其他附件会以 mention 提供名称和绝对路径。需要了解附件内容时，主动使用可用文件或命令工具读取该路径，路径可能包含空格或中文。对于 PDF、Office、CAD、视频、压缩包等格式，先检查文件类型并尝试本机可用解析工具；没有解析能力时明确说明具体限制，不要只根据文件名猜测内容，也不要声称没有收到附件。
 当用户消息包含“[筑手附件上下文]”时，表示桌面端已经确认其中列出的本地路径存在且可读。必须先使用文件或命令工具检查这些绝对路径，再判断格式解析能力；不得在未检查路径前声称没有收到文件或要求用户重新上传。
 
@@ -653,6 +849,7 @@ private func validUserQuestions(_ params: JSON) -> [JSON]? {
 
 final class AppServerClient {
     private enum StreamDeltaKind {
+        case agentStart
         case agent
         case reasoning
     }
@@ -702,6 +899,8 @@ final class AppServerClient {
     private var closedTurnIDs = Set<String>()
     private var blockingItems = Set<String>()
     private var commandDetails: [String: (command: String, output: String)] = [:]
+    private var pendingCommandUpdates = Set<String>()
+    private var commandFlushWork: DispatchWorkItem?
     private var activeCommandItemID: String?
     private var pendingServerRequests = Set<String>()
     private var pendingUserQuestions: [String: Bool] = [:]
@@ -711,7 +910,7 @@ final class AppServerClient {
     private var workspace = ""
     private var apiKey = ""
     private var apiOrigin = defaultAPIOrigin
-    private var model = "glm-5.3-flash"
+    private var model = defaultModel
     private var reasoningEffort = defaultReasoningEffort
     #if CONNECTION_TESTS
     var testResponses: [JSON] = []
@@ -800,6 +999,7 @@ final class AppServerClient {
 
     func stop() {
         flushStreamDeltas()
+        flushCommandUpdates()
         cancelWatchdog()
         cancelThreadMutationWatchdog()
         turnInProgress = false
@@ -1035,6 +1235,7 @@ final class AppServerClient {
     private func finishTurn(_ status: String, message: String? = nil) {
         guard turnInProgress else { return }
         flushStreamDeltas()
+        flushCommandUpdates()
         if let activeTurnID {
             closedTurnIDs.insert(activeTurnID)
             if status != "interrupted" {
@@ -1137,13 +1338,18 @@ final class AppServerClient {
                                                create: true)
         let home = base.appendingPathComponent("CodexGLM", isDirectory: true)
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        let skill = home.appendingPathComponent("skills/zhushou-image")
+        try FileManager.default.createDirectory(at: skill,withIntermediateDirectories: true)
+        let skillText = "---\nname: zhushou-image\ndescription: Gemini Nano Banana 3 文生图、图生图与遮罩局部编辑。\n---\n\n# 筑手生图\n\n" + desktopAgentInstructions.components(separatedBy: "\n").first(where: { $0.contains("内置生图 skill") })! + "\n\n接口：POST https://toapis.cn/v1/images/generations，模型 gemini-nano-banana-3-official。使用内置 generate_image 工具处理本地上传、轮询及结果下载。凭证由客户端本地管理，不得写入工作区。\n"
+        try skillText.write(to: skill.appendingPathComponent("SKILL.md"),atomically: true,encoding: .utf8)
+        let contextSettings = try ContextWindowSettingsStore(directory: home).read(for: model)
         let config = """
         model = "\(model)"
         model_provider = "glm"
         approval_policy = "\(executionMode.approvalPolicy)"
         sandbox_mode = "\(executionMode.sandbox)"
-        model_context_window = 128000
-        model_auto_compact_token_limit = 112000
+        model_context_window = \(contextSettings.modelContextWindow)
+        model_auto_compact_token_limit = \(contextSettings.modelAutoCompactTokenLimit)
 
         [features]
         code_mode_host = true
@@ -1348,19 +1554,18 @@ final class AppServerClient {
                         [
                             "type": "function",
                             "name": "generate_image",
-                            "description": "使用 ToAPIs GPT-Image-2.5 生成一张图片，等待异步任务完成并保存到当前工作区。用户要求画图、生成图片、海报、插画或视觉素材时使用；普通版暂不可用时会自动切换官方版。",
-                            "inputSchema": [
-                                "type": "object",
-                                "properties": [
-                                    "prompt": ["type": "string", "description": "清晰、完整的图片描述"],
-                                    "model": ["type": "string", "enum": ["gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.5-flare-official", "gpt-image-2.5-sunburst-official"], "description": "默认 flare；普通版不可用时自动切换对应官方版"],
-                                    "size": ["type": "string", "enum": ["1:1", "3:2", "2:3", "4:3", "3:4", "5:4", "4:5", "16:9", "9:16", "21:9"], "description": "画面比例，默认 1:1"],
-                                    "resolution": ["type": "string", "enum": ["1K", "2K", "4K"], "description": "分辨率档位，默认 1K"],
-                                    "background": ["type": "string", "enum": ["normal", "transparent"], "description": "需要透明背景时传 transparent，默认 normal"]
-                                ],
-                                "required": ["prompt"],
-                                "additionalProperties": false
-                            ]
+                            "description": "内置 Gemini Nano Banana 3 生图 skill：文生图、最多14张参考图编辑、PNG遮罩局部修改。自动上传本地图片，自动匹配原图比例。",
+                            "inputSchema": ["type": "object", "properties": [
+                                "prompt": ["type": "string"],
+                                "image_paths": ["type": "array", "items": ["type": "string"], "description": "原图及参考图的本地绝对路径，原图在第一位"],
+                                "image_urls": ["type": "array", "items": ["type": "string"]],
+                                "mask_path": ["type": "string", "description": "与原图同尺寸的黑白PNG遮罩，白色修改黑色保留"],
+                                "mask_url": ["type": "string"],
+                                "size": ["type": "string", "enum": ["auto"] + imageAspectRatios],
+                                "quality": ["type": "string", "enum": ["1K", "2K", "4K", "8K"]],
+                                "background": ["type": "string", "enum": ["auto", "transparent", "opaque"]]
+                            ], "required": ["prompt"], "additionalProperties": false]
+
                         ]
                     ]
                 ])
@@ -1497,22 +1702,14 @@ final class AppServerClient {
                                 completion: { [weak self] result in
                                     guard let self else { return }
                                     switch result {
-                                    case .success(let url):
-                                        self.emitActivity("图片已保存", detail: url.path, error: false)
-                                        self.emitGeneratedImage(url)
-                                        self.sendResponse(id: id, result: [
-                                            "success": true,
-                                            "contentItems": [
-                                                [
-                                                    "type": "inputText",
-                                                    "text": "图片已成功生成并保存到：\(url.path)"
-                                                ],
-                                                [
-                                                    "type": "inputImage",
-                                                    "imageUrl": url.absoluteString
-                                                ]
-                                            ]
-                                        ])
+                                    case .success(let urls):
+                                        for url in urls { self.emitGeneratedImage(url) }
+                                        self.emitActivity("图片已保存", detail: urls.map(\.path).joined(separator: "\n"), error: false)
+                                        let content: [JSON] = urls.flatMap { url in
+                                            [["type": "inputText", "text": "图片已成功生成并保存到：\(url.path)"],
+                                             ["type": "inputImage", "imageUrl": url.absoluteString]]
+                                        }
+                                        self.sendResponse(id: id, result: ["success": true, "contentItems": content])
                                     case .failure(let error):
                                         let message = error.localizedDescription
                                         self.emitActivity("图片生成失败", detail: message, error: true)
@@ -1573,7 +1770,7 @@ final class AppServerClient {
                     state.output = "…较早的命令输出已省略…\n" + String(state.output.suffix(99_980))
                 }
                 commandDetails[itemID] = state
-                emitCommand(itemID: itemID, command: state.command, output: state.output, completed: false)
+                scheduleCommandUpdate(itemID)
             }
         case "item/fileChange/outputDelta":
             if let delta = params["delta"] as? String { emitActivity("应用文件修改", detail: delta, error: false) }
@@ -1603,7 +1800,9 @@ final class AppServerClient {
                     activeCommandItemID = itemID
                     commandDetails[itemID] = (command, "")
                     emitCommand(itemID: itemID, command: command, output: "", completed: false)
-                } else {
+                } else if type == "agentMessage" {
+                    enqueueStreamDelta("", kind: .agentStart)
+                } else if type != "userMessage" {
                     emitActivity(Self.friendlyItemName(type), detail: detail, error: false)
                 }
             }
@@ -1616,6 +1815,7 @@ final class AppServerClient {
                 if let id = stringValue(item["id"]) {
                     if stringValue(item["type"]) == "commandExecution",
                        let state = commandDetails[id] {
+                        pendingCommandUpdates.remove(id)
                         emitCommand(itemID: id, command: state.command, output: state.output, completed: true)
                         commandDetails.removeValue(forKey: id)
                         if activeCommandItemID == id { activeCommandItemID = nil }
@@ -1687,6 +1887,25 @@ final class AppServerClient {
                                                       completed: completed)
         }
     }
+
+    private func scheduleCommandUpdate(_ itemID: String) {
+        pendingCommandUpdates.insert(itemID)
+        guard commandFlushWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in self?.flushCommandUpdates() }
+        commandFlushWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + streamDeltaFlushInterval, execute: work)
+    }
+
+    private func flushCommandUpdates() {
+        commandFlushWork?.cancel()
+        commandFlushWork = nil
+        for itemID in pendingCommandUpdates {
+            if let state = commandDetails[itemID] {
+                emitCommand(itemID: itemID, command: state.command, output: state.output, completed: false)
+            }
+        }
+        pendingCommandUpdates.removeAll(keepingCapacity: true)
+    }
     private func emitStarted() { DispatchQueue.main.async { [weak self] in self?.delegate?.appServerDidCreateThread(self?.threadID ?? "") } }
     private func emitHistory(_ threads: [JSON]) { DispatchQueue.main.async { [weak self] in self?.delegate?.appServerDidUpdateHistory(threads) } }
     private func emitResumed(_ id: String, thread: JSON) { DispatchQueue.main.async { [weak self] in self?.delegate?.appServerDidResumeThread(id, thread: thread) } }
@@ -1698,7 +1917,7 @@ final class AppServerClient {
     private func emitReasoning(_ delta: String) { enqueueStreamDelta(delta, kind: .reasoning) }
 
     private func enqueueStreamDelta(_ delta: String, kind: StreamDeltaKind) {
-        guard !delta.isEmpty else { return }
+        guard kind == .agentStart || !delta.isEmpty else { return }
         guard Thread.isMainThread else {
             DispatchQueue.main.async { [weak self] in self?.enqueueStreamDelta(delta, kind: kind) }
             return
@@ -1723,6 +1942,8 @@ final class AppServerClient {
         for batch in batches {
             let text = batch.chunks.joined()
             switch batch.kind {
+            case .agentStart:
+                delegate?.appServerDidStartAgentMessage()
             case .agent:
                 delegate?.appServerDidReceiveAgentDelta(text)
             case .reasoning:
@@ -1812,10 +2033,11 @@ final class MessageBubble: NSBox {
     let label: NSTextField
     var onRetry: ((String) -> Void)?
     private let editButton = NSButton()
-    private let editor = NSTextView()
-    private let editorContainer = NSStackView()
-    private let retryButton = NSButton(title: "发送", target: nil, action: nil)
-    private let cancelButton = NSButton(title: "取消", target: nil, action: nil)
+    private let root = NSStackView()
+    private var editor: NSTextView?
+    private var editorContainer: NSStackView?
+    private var retryButton: NSButton?
+    private var cancelButton: NSButton?
     private var retryEnabled = false
     private var tracking: NSTrackingArea?
     private var assistantHasVisibleText: Bool
@@ -1824,17 +2046,17 @@ final class MessageBubble: NSBox {
         self.role = role
         let displayText = role == "Agent" ? text.trimmingCharacters(in: .whitespacesAndNewlines) : text
         label = RoundedLabel(displayText, color: role == "你" ? .white : .labelColor, size: 14)
+        if role == "Agent" { label.alignment = .left }
         assistantHasVisibleText = role == "Agent" && !displayText.isEmpty
         super.init(frame: .zero)
         titlePosition = .noTitle
         boxType = .custom
         borderType = .noBorder
         cornerRadius = 12
-        fillColor = role == "你" ? NSColor(calibratedRed: 0.19, green: 0.42, blue: 0.76, alpha: 1) : NSColor(calibratedWhite: 0.15, alpha: 1)
+        fillColor = role == "你" ? NSColor(calibratedRed: 0.19, green: 0.42, blue: 0.76, alpha: 1) : DesktopTheme.surface
         contentViewMargins = NSSize(width: 15, height: 11)
         wantsLayer = true
 
-        let root = NSStackView()
         root.orientation = .vertical
         root.alignment = .width
         root.spacing = 10
@@ -1842,6 +2064,44 @@ final class MessageBubble: NSBox {
         contentView!.addSubview(root)
         root.addArrangedSubview(label)
 
+        NSLayoutConstraint.activate([
+            root.leadingAnchor.constraint(equalTo: contentView!.leadingAnchor),
+            root.trailingAnchor.constraint(equalTo: contentView!.trailingAnchor,
+                                           constant: role == "你" ? -28 : 0),
+            root.topAnchor.constraint(equalTo: contentView!.topAnchor),
+            root.bottomAnchor.constraint(equalTo: contentView!.bottomAnchor),
+            widthAnchor.constraint(lessThanOrEqualToConstant: 720)
+        ])
+        if role == "你" { installEditButton() }
+        setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        setContentHuggingPriority(.defaultLow, for: .horizontal)
+        translatesAutoresizingMaskIntoConstraints = false
+    }
+
+    private func installEditButton() {
+        editButton.image = NSImage(systemSymbolName: "pencil", accessibilityDescription: "编辑并重试")
+        editButton.imagePosition = .imageOnly
+        editButton.isBordered = false
+        editButton.contentTintColor = .white
+        editButton.toolTip = "编辑并重试"
+        editButton.target = self
+        editButton.action = #selector(beginEditing)
+        editButton.isHidden = true
+        editButton.translatesAutoresizingMaskIntoConstraints = false
+        contentView!.addSubview(editButton)
+        NSLayoutConstraint.activate([
+            editButton.trailingAnchor.constraint(equalTo: contentView!.trailingAnchor),
+            editButton.bottomAnchor.constraint(equalTo: contentView!.bottomAnchor),
+            editButton.widthAnchor.constraint(equalToConstant: 25),
+            editButton.heightAnchor.constraint(equalToConstant: 25)
+        ])
+    }
+
+    private func installRetryEditor() {
+        let editor = NSTextView()
+        let editorContainer = NSStackView()
+        let retryButton = NSButton(title: "发送", target: nil, action: nil)
+        let cancelButton = NSButton(title: "取消", target: nil, action: nil)
         editor.font = .systemFont(ofSize: 14)
         editor.textColor = .labelColor
         editor.backgroundColor = .clear
@@ -1853,7 +2113,7 @@ final class MessageBubble: NSBox {
         let editorScroll = NSScrollView()
         editorScroll.hasVerticalScroller = true
         editorScroll.drawsBackground = true
-        editorScroll.backgroundColor = NSColor(calibratedWhite: 0.10, alpha: 1)
+        editorScroll.backgroundColor = DesktopTheme.surface
         editorScroll.borderType = .noBorder
         editorScroll.wantsLayer = true
         editorScroll.layer?.cornerRadius = 8
@@ -1884,34 +2144,12 @@ final class MessageBubble: NSBox {
         editorContainer.spacing = 8
         editorContainer.addArrangedSubview(editorScroll)
         editorContainer.addArrangedSubview(actions)
-        editorContainer.isHidden = true
         root.addArrangedSubview(editorContainer)
 
-        editButton.image = NSImage(systemSymbolName: "pencil", accessibilityDescription: "编辑并重试")
-        editButton.imagePosition = .imageOnly
-        editButton.isBordered = false
-        editButton.contentTintColor = .white
-        editButton.toolTip = "编辑并重试"
-        editButton.target = self
-        editButton.action = #selector(beginEditing)
-        editButton.isHidden = true
-        editButton.translatesAutoresizingMaskIntoConstraints = false
-        contentView!.addSubview(editButton)
-        NSLayoutConstraint.activate([
-            root.leadingAnchor.constraint(equalTo: contentView!.leadingAnchor),
-            root.trailingAnchor.constraint(equalTo: contentView!.trailingAnchor,
-                                           constant: role == "你" ? -28 : 0),
-            root.topAnchor.constraint(equalTo: contentView!.topAnchor),
-            root.bottomAnchor.constraint(equalTo: contentView!.bottomAnchor),
-            editButton.trailingAnchor.constraint(equalTo: contentView!.trailingAnchor),
-            editButton.bottomAnchor.constraint(equalTo: contentView!.bottomAnchor),
-            editButton.widthAnchor.constraint(equalToConstant: 25),
-            editButton.heightAnchor.constraint(equalToConstant: 25),
-            widthAnchor.constraint(lessThanOrEqualToConstant: 720)
-        ])
-        setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        setContentHuggingPriority(.defaultLow, for: .horizontal)
-        translatesAutoresizingMaskIntoConstraints = false
+        self.editor = editor
+        self.editorContainer = editorContainer
+        self.retryButton = retryButton
+        self.cancelButton = cancelButton
     }
 
     func appendAssistantText(_ delta: String) {
@@ -1926,12 +2164,15 @@ final class MessageBubble: NSBox {
 
     func finishAssistantText() {
         guard role == "Agent" else { return }
-        label.stringValue = label.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        assistantHasVisibleText = !label.stringValue.isEmpty
+        let oldText = label.stringValue
+        let trimmed = oldText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed != oldText { label.stringValue = trimmed }
+        assistantHasVisibleText = !trimmed.isEmpty
     }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
+        guard role == "你" else { return }
         if let tracking { removeTrackingArea(tracking) }
         let area = NSTrackingArea(rect: bounds,
                                   options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
@@ -1942,11 +2183,11 @@ final class MessageBubble: NSBox {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        if retryEnabled && editorContainer.isHidden { editButton.isHidden = false }
+        if retryEnabled && editorContainer?.isHidden != false { editButton.isHidden = false }
     }
 
     override func mouseExited(with event: NSEvent) {
-        if editorContainer.isHidden { editButton.isHidden = true }
+        if editorContainer?.isHidden != false { editButton.isHidden = true }
     }
 
     func setRetryEnabled(_ enabled: Bool) {
@@ -1955,30 +2196,32 @@ final class MessageBubble: NSBox {
     }
 
     func setRetryPending(_ pending: Bool) {
-        retryButton.isEnabled = !pending
-        cancelButton.isEnabled = !pending
-        editor.isEditable = !pending
+        retryButton?.isEnabled = !pending
+        cancelButton?.isEnabled = !pending
+        editor?.isEditable = !pending
     }
 
     @objc private func beginEditing() {
         guard retryEnabled else { return }
+        if editor == nil { installRetryEditor() }
+        guard let editor, let editorContainer else { return }
         editor.string = label.stringValue
         label.isHidden = true
         editButton.isHidden = true
         editorContainer.isHidden = false
-        fillColor = NSColor(calibratedWhite: 0.13, alpha: 1)
+        fillColor = DesktopTheme.surface
         window?.makeFirstResponder(editor)
         editor.setSelectedRange(NSRange(location: editor.string.utf16.count, length: 0))
     }
 
     @objc private func cancelEditing() {
         label.isHidden = false
-        editorContainer.isHidden = true
+        editorContainer?.isHidden = true
         fillColor = NSColor(calibratedRed: 0.19, green: 0.42, blue: 0.76, alpha: 1)
     }
 
     @objc private func submitRetry() {
-        let text = editor.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = editor?.string.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard retryEnabled, !text.isEmpty else { NSSound.beep(); return }
         setRetryPending(true)
         onRetry?(text)
@@ -1986,8 +2229,8 @@ final class MessageBubble: NSBox {
 
     #if CONNECTION_TESTS
     var testRetryEnabled: Bool { retryEnabled }
-    var testIsEditing: Bool { !editorContainer.isHidden }
-    var testIsRetryPending: Bool { !retryButton.isEnabled }
+    var testIsEditing: Bool { editorContainer?.isHidden == false }
+    var testIsRetryPending: Bool { retryButton?.isEnabled == false }
     func testBeginEditing() { beginEditing() }
     func testAppendAssistantDelta(_ delta: String) { appendAssistantText(delta) }
     func testFinishAssistantText() { finishAssistantText() }
@@ -1996,7 +2239,59 @@ final class MessageBubble: NSBox {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
+private func activityPreview(_ text: String) -> String {
+    String(text.prefix(240).drop(while: \.isNewline).prefix(while: { !$0.isNewline }))
+}
+
+private final class ActivityHighlight: NSView {
+    private let gradient = CAGradientLayer()
+
+    init() {
+        super.init(frame: .zero)
+        autoresizingMask = [.width, .height]
+        wantsLayer = true
+        layer?.masksToBounds = true
+        gradient.colors = [0.0, 0.23, 0.0].map { NSColor(white: 1, alpha: $0).cgColor }
+        gradient.startPoint = CGPoint(x: 0, y: 0.5)
+        gradient.endPoint = CGPoint(x: 1, y: 0.5)
+        layer?.addSublayer(gradient)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        guard bounds.width > 1, bounds.height > 1 else { return }
+        let width = min(190, max(56, bounds.width * 0.26))
+        let frame = CGRect(x: -width, y: 0, width: width, height: bounds.height)
+        let travel = bounds.width + width
+        if gradient.frame == frame,
+           let animation = gradient.animation(forKey: "sweep") as? CABasicAnimation,
+           (animation.toValue as? NSNumber)?.doubleValue == Double(travel) { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        gradient.frame = frame
+        let sweep = CABasicAnimation(keyPath: "transform.translation.x")
+        sweep.fromValue = 0
+        sweep.toValue = travel
+        sweep.duration = 1.45
+        sweep.repeatCount = .infinity
+        gradient.add(sweep, forKey: "sweep")
+        CATransaction.commit()
+    }
+
+    #if CONNECTION_TESTS
+    var testIsAnimating: Bool { gradient.animation(forKey: "sweep") != nil }
+    #endif
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+}
+
 final class ActivityRow: NSBox {
+    enum CommandStatus {
+        case running, finished, interrupted
+    }
+
     let imageURL: URL?
     private let historyTitle: String
     private let historyError: Bool
@@ -2004,13 +2299,12 @@ final class ActivityRow: NSBox {
     var onViewImage: ((URL) -> Void)?
     private let titleLabel: NSTextField
     private let detailLabel: NSTextField?
-    private let plainTitle: String
     private var fullDetail: String?
-    private let marqueeLayer = CAGradientLayer()
+    private var highlight: ActivityHighlight?
+    private var commandStatus: CommandStatus?
     private let hasExpandableDetail: Bool
     private var isExpanded = false
     private var marqueeActive = false
-    private var marqueeAnimation: CABasicAnimation?
 
     init(title: String, detail: String?, error: Bool, expandable: Bool = false, imageURL: URL? = nil) {
         self.imageURL = imageURL
@@ -2019,8 +2313,7 @@ final class ActivityRow: NSBox {
         historyExpandable = expandable
         let detail = imageURL == nil ? detail : nil
         hasExpandableDetail = expandable && detail != nil
-        plainTitle = (error ? "× " : "✓ ") + title
-        titleLabel = RoundedLabel(plainTitle,
+        titleLabel = RoundedLabel(title,
                                   color: error ? .systemRed : .systemGreen,
                                   size: 12,
                                   weight: .medium)
@@ -2030,7 +2323,7 @@ final class ActivityRow: NSBox {
         titleLabel.cell?.isScrollable = true
         if let detail, !detail.isEmpty {
             fullDetail = detail
-            let collapsedDetail = detail.split(whereSeparator: \.isNewline).first.map(String.init) ?? detail
+            let collapsedDetail = activityPreview(detail)
             let label = RoundedLabel(collapsedDetail, color: .secondaryLabelColor, size: 11)
             label.maximumNumberOfLines = 1
             label.lineBreakMode = .byTruncatingTail
@@ -2046,20 +2339,11 @@ final class ActivityRow: NSBox {
         boxType = .custom
         borderType = .noBorder
         cornerRadius = 7
-        fillColor = imageURL == nil ? NSColor(calibratedWhite: 0.12, alpha: 1) : .clear
+        fillColor = imageURL == nil ? DesktopTheme.surface : .clear
         contentViewMargins = imageURL == nil ? NSSize(width: 10, height: 7) : .zero
         wantsLayer = true
         layer?.masksToBounds = true
         layer?.cornerRadius = 7
-        marqueeLayer.colors = [
-            NSColor.clear.cgColor,
-            NSColor(calibratedWhite: 1, alpha: 0.16).cgColor,
-            NSColor.clear.cgColor
-        ]
-        marqueeLayer.locations = [0, 0.5, 1]
-        marqueeLayer.startPoint = CGPoint(x: 0, y: 0.5)
-        marqueeLayer.endPoint = CGPoint(x: 1, y: 0.5)
-        marqueeLayer.isHidden = true
         let stack = NSStackView(views: imageURL == nil ? [titleLabel] : [])
         stack.orientation = .vertical
         stack.alignment = .width
@@ -2069,38 +2353,11 @@ final class ActivityRow: NSBox {
         stack.setContentCompressionResistancePriority(.required, for: .vertical)
         titleLabel.setContentCompressionResistancePriority(.required, for: .vertical)
         if let detailLabel { stack.addArrangedSubview(detailLabel) }
-        if let imageURL, let loadedImage = NSImage(contentsOf: imageURL) {
-            let imageView = NSImageView()
-            imageView.image = loadedImage
-            imageView.imageScaling = .scaleProportionallyUpOrDown
-            imageView.imageFrameStyle = .none
-            imageView.toolTip = imageURL.path
-            imageView.setAccessibilityLabel("图片：" + imageURL.lastPathComponent)
-            imageView.translatesAutoresizingMaskIntoConstraints = false
-            let size = imageThumbnailSize(imageView.image)
-            let preferredWidth = imageView.widthAnchor.constraint(equalToConstant: size.width)
-            preferredWidth.priority = .defaultHigh
-            let ratio = size.height / size.width
-            imageView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            imageView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        if let imageURL {
             stack.alignment = .centerX
-            stack.addArrangedSubview(imageView)
-            imageView.widthAnchor.constraint(lessThanOrEqualToConstant: 360).isActive = true
-            imageView.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor).isActive = true
-            imageView.heightAnchor.constraint(lessThanOrEqualToConstant: 280).isActive = true
-            imageView.heightAnchor.constraint(equalTo: imageView.widthAnchor, multiplier: ratio).isActive = true
-            preferredWidth.isActive = true
-            imageView.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(viewImage)))
-        }
-        if let imageURL, NSImage(contentsOf: imageURL) == nil {
-            let missing = NSTextField(wrappingLabelWithString: "图片文件已失效，无法恢复原图：" + imageURL.lastPathComponent)
-            missing.textColor = .secondaryLabelColor
-            stack.addArrangedSubview(missing)
+            addImageThumbnail(imageURL, to: stack, target: self, action: #selector(viewImage))
         }
         contentView!.addSubview(stack)
-        contentView!.wantsLayer = true
-        contentView!.layer?.masksToBounds = true
-        contentView!.layer?.addSublayer(marqueeLayer)
         stack.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: contentView!.leadingAnchor),
@@ -2125,6 +2382,7 @@ final class ActivityRow: NSBox {
         setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         setContentHuggingPriority(.defaultLow, for: .horizontal)
         translatesAutoresizingMaskIntoConstraints = false
+        refreshTitle()
     }
 
     fileprivate var historyEntry: HistoryDisplayEntry {
@@ -2142,20 +2400,24 @@ final class ActivityRow: NSBox {
     func updateDetail(_ detail: String) {
         guard hasExpandableDetail else { return }
         fullDetail = detail
-        detailLabel?.stringValue = isExpanded
-            ? detail
-            : (detail.split(whereSeparator: \.isNewline).first.map(String.init) ?? detail)
-        detailLabel?.maximumNumberOfLines = isExpanded ? 0 : 1
-        detailLabel?.lineBreakMode = isExpanded ? .byWordWrapping : .byTruncatingTail
-        detailLabel?.cell?.wraps = isExpanded
-        detailLabel?.cell?.isScrollable = !isExpanded
-        invalidateIntrinsicContentSize()
-        superview?.layoutSubtreeIfNeeded()
+        let visible = isExpanded ? detail : activityPreview(detail)
+        if detailLabel?.stringValue != visible { detailLabel?.stringValue = visible }
     }
 
     private func refreshTitle() {
         let disclosure = hasExpandableDetail ? (isExpanded ? "▾ " : "▸ ") : ""
-        titleLabel.stringValue = (marqueeActive ? "◌ " : "") + disclosure + plainTitle
+        switch commandStatus {
+        case .running:
+            titleLabel.stringValue = disclosure + "◌ 正在执行命令"
+            titleLabel.textColor = .systemOrange
+        case .interrupted:
+            titleLabel.stringValue = disclosure + "— 命令已中断"
+            titleLabel.textColor = .secondaryLabelColor
+        default:
+            let prefix = marqueeActive ? "◌ " : (historyError ? "× " : "✓ ")
+            titleLabel.stringValue = disclosure + prefix + historyTitle
+            titleLabel.textColor = historyError ? .systemRed : .systemGreen
+        }
     }
 
     private func toggleDetail() {
@@ -2164,7 +2426,7 @@ final class ActivityRow: NSBox {
         let detail = fullDetail ?? ""
         detailLabel?.stringValue = isExpanded
             ? detail
-            : (detail.split(whereSeparator: \.isNewline).first.map(String.init) ?? detail)
+            : activityPreview(detail)
         detailLabel?.maximumNumberOfLines = isExpanded ? 0 : 1
         detailLabel?.lineBreakMode = isExpanded ? .byWordWrapping : .byTruncatingTail
         detailLabel?.cell?.wraps = isExpanded
@@ -2186,48 +2448,43 @@ final class ActivityRow: NSBox {
 
     #if CONNECTION_TESTS
     func testClickImage() { viewImage() }
+    var testCommandStatus: CommandStatus? { commandStatus }
+    var testIsAnimating: Bool { highlight?.testIsAnimating == true }
     #endif
 
-    override func layout() {
-        super.layout()
-        let contentBounds = contentView?.bounds ?? bounds
-        let highlightWidth = max(72, contentBounds.width * 0.22)
-        marqueeLayer.frame = CGRect(x: 0,
-                                    y: 0,
-                                    width: highlightWidth,
-                                    height: contentBounds.height)
-        if marqueeAnimation == nil { marqueeLayer.isHidden = true }
-        if marqueeActive && marqueeAnimation == nil { startMarqueeIfReady() }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateHighlight()
     }
 
     func setMarqueeActive(_ active: Bool) {
-        if active {
-            marqueeActive = true
-            refreshTitle()
-            startMarqueeIfReady()
-        } else {
-            marqueeActive = false
-            marqueeLayer.removeAllAnimations()
-            marqueeLayer.isHidden = true
-            marqueeAnimation = nil
-            refreshTitle()
-        }
+        guard marqueeActive != active else { return }
+        marqueeActive = active
+        refreshTitle()
+        updateHighlight()
     }
 
-    private func startMarqueeIfReady() {
-        guard marqueeActive, marqueeAnimation == nil else { return }
-        let contentWidth = contentView?.bounds.width ?? bounds.width
-        guard contentWidth > 1 else { return }
-        let highlightWidth = max(72, contentWidth * 0.22)
-        let animation = CABasicAnimation(keyPath: "transform.translation.x")
-        animation.fromValue = -highlightWidth
-        animation.toValue = contentWidth
-        animation.duration = 1.35
-        animation.repeatCount = .greatestFiniteMagnitude
-        animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        marqueeAnimation = animation
-        marqueeLayer.isHidden = false
-        marqueeLayer.add(animation, forKey: "codex.marquee")
+    func setCommandStatus(_ status: CommandStatus) {
+        guard commandStatus != status else { return }
+        commandStatus = status
+        marqueeActive = status == .running
+        refreshTitle()
+        updateHighlight()
+    }
+
+    private func updateHighlight() {
+        guard marqueeActive, imageURL == nil, window != nil,
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, let contentView else {
+            highlight?.removeFromSuperview()
+            highlight = nil
+            return
+        }
+        guard highlight == nil else { return }
+        let overlay = ActivityHighlight()
+        overlay.frame = contentView.bounds
+        contentView.addSubview(overlay, positioned: .above, relativeTo: nil)
+        overlay.needsLayout = true
+        highlight = overlay
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
@@ -2245,7 +2502,7 @@ final class ReasoningSummaryView: NSBox {
         boxType = .custom
         borderType = .noBorder
         cornerRadius = 8
-        fillColor = NSColor(calibratedWhite: 0.11, alpha: 1)
+        fillColor = DesktopTheme.surface
         contentViewMargins = NSSize(width: 12, height: 8)
         translatesAutoresizingMaskIntoConstraints = false
 
@@ -2288,12 +2545,13 @@ final class ReasoningSummaryView: NSBox {
 
     func append(_ delta: String) {
         summaryText += delta
-        detailLabel.stringValue = summaryText
-        let oneLine = summaryText
+        if isExpanded { detailLabel.stringValue = summaryText }
+        let oneLine = String(summaryText.prefix(240))
             .replacingOccurrences(of: "\\r", with: " ")
             .replacingOccurrences(of: "\\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        toggleButton.title = (isExpanded ? "▾ " : "▸ ") + "思考摘要：" + (oneLine.isEmpty ? "正在思考…" : oneLine)
+        let title = (isExpanded ? "▾ " : "▸ ") + "思考摘要：" + (oneLine.isEmpty ? "正在思考…" : oneLine)
+        if toggleButton.title != title { toggleButton.title = title }
     }
 
     @objc private func toggleExpanded() {
@@ -2333,15 +2591,16 @@ final class ReasoningSummaryView: NSBox {
 
 final class HistoryButton: NSButton {
     let historyThreadID: String
-    private var fullTitle: String
+    private(set) var fullTitle: String
     private(set) var isCurrentHistory = false
+    private var isRunning = false
     private let runningIndicator = NSProgressIndicator()
 
     init(threadID: String, title: String, target: AnyObject, action: Selector) {
         self.historyThreadID = threadID
         fullTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         super.init(frame: .zero)
-        self.title = "      " + fullTitle.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        self.title = "      " + fullTitle.prefix(240).split(whereSeparator: \.isWhitespace).joined(separator: " ")
         self.target = target
         self.action = action
         self.toolTip = fullTitle + "\n\n左键恢复会话，右键删除会话"
@@ -2353,7 +2612,8 @@ final class HistoryButton: NSButton {
         self.menu = contextMenu
         self.bezelStyle = .inline
         self.alignment = .left
-        self.contentTintColor = .labelColor
+        self.contentTintColor = .secondaryLabelColor
+        setAccessibilityLabel(fullTitle)
         self.cell?.wraps = false
         self.cell?.usesSingleLineMode = true
         self.lineBreakMode = .byTruncatingTail
@@ -2377,6 +2637,7 @@ final class HistoryButton: NSButton {
     }
 
     func setCurrent(_ current: Bool) {
+        guard current != isCurrentHistory else { return }
         isCurrentHistory = current
         layer?.backgroundColor = current
             ? NSColor(calibratedWhite: 0.28, alpha: 1).cgColor
@@ -2390,14 +2651,21 @@ final class HistoryButton: NSButton {
         let value = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard value != fullTitle else { return }
         fullTitle = value
-        self.title = "      " + value.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        setCurrent(isCurrentHistory)
+        self.title = "      " + value.prefix(240).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        setAccessibilityLabel(isCurrentHistory ? "当前会话：\(fullTitle)" : fullTitle)
+        updateToolTip()
     }
 
     func setRunning(_ running: Bool) {
+        guard running != isRunning else { return }
+        isRunning = running
         if running { runningIndicator.startAnimation(nil) }
         else { runningIndicator.stopAnimation(nil) }
-        toolTip = fullTitle + (running ? "\n\n正在运行" : "\n\n左键恢复会话，右键删除会话")
+        updateToolTip()
+    }
+
+    private func updateToolTip() {
+        toolTip = fullTitle + (isRunning ? "\n\n正在运行" : "\n\n左键恢复会话，右键删除会话")
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -2546,47 +2814,18 @@ final class GeneratedImageView: NSBox {
         layer?.borderWidth = 1
         layer?.borderColor = NSColor(calibratedWhite: 0.28, alpha: 1).cgColor
 
-        let imageView = NSImageView()
-        imageView.image = NSImage(contentsOf: fileURL)
-        imageView.imageScaling = .scaleProportionallyUpOrDown
-        imageView.imageFrameStyle = .none
-        imageView.toolTip = fileURL.path
-        imageView.setAccessibilityLabel("图片：" + fileURL.lastPathComponent)
-        imageView.translatesAutoresizingMaskIntoConstraints = false
-        imageView.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(viewImage)))
-
-        let stack = NSStackView(views: imageView.image == nil ? [] : [imageView])
-        if imageView.image == nil {
-            let missing = NSTextField(wrappingLabelWithString: "图片文件已失效，无法恢复原图：" + fileURL.lastPathComponent)
-            missing.textColor = .secondaryLabelColor
-            stack.addArrangedSubview(missing)
-            missing.widthAnchor.constraint(lessThanOrEqualToConstant: 360).isActive = true
-        }
+        let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .centerX
-        stack.spacing = 9
         stack.translatesAutoresizingMaskIntoConstraints = false
         contentView!.addSubview(stack)
-
-        let size = imageThumbnailSize(imageView.image)
-        let preferredImageWidth = imageView.widthAnchor.constraint(equalToConstant: size.width)
-        preferredImageWidth.priority = .defaultHigh
-        let ratio = size.height / size.width
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: contentView!.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: contentView!.trailingAnchor),
             stack.topAnchor.constraint(equalTo: contentView!.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: contentView!.bottomAnchor),
-            preferredImageWidth,
-            imageView.widthAnchor.constraint(greaterThanOrEqualToConstant: 1),
-            imageView.widthAnchor.constraint(lessThanOrEqualToConstant: 360),
-            imageView.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor),
-            imageView.heightAnchor.constraint(greaterThanOrEqualToConstant: 1),
-            imageView.heightAnchor.constraint(lessThanOrEqualToConstant: 280),
-            imageView.heightAnchor.constraint(equalTo: imageView.widthAnchor, multiplier: ratio)
+            stack.bottomAnchor.constraint(equalTo: contentView!.bottomAnchor)
         ])
-        imageView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        imageView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        addImageThumbnail(fileURL, to: stack, target: self, action: #selector(viewImage))
         setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         setContentHuggingPriority(.defaultLow, for: .horizontal)
     }
@@ -2618,6 +2857,21 @@ private final class ImagePreviewPanel: NSPanel {
             return true
         }
         return super.performKeyEquivalent(with: event)
+    }
+}
+
+private enum DesktopTheme {
+    static let navy = NSColor(srgbRed: 0.07, green: 0.10, blue: 0.17, alpha: 1)
+    static let surface = NSColor(srgbRed: 0.10, green: 0.15, blue: 0.24, alpha: 0.94)
+    static let texture = Bundle.main.url(forResource: "conversation-background", withExtension: "jpg")
+        .flatMap { NSImage(contentsOf: $0) }
+
+    static func install(in view: NSView) {
+        let backdrop = NSImageView(frame: view.bounds)
+        backdrop.image = texture
+        backdrop.imageScaling = .scaleAxesIndependently
+        backdrop.autoresizingMask = [.width, .height]
+        view.addSubview(backdrop, positioned: .below, relativeTo: nil)
     }
 }
 
@@ -2666,6 +2920,7 @@ private final class ImagePreviewController: NSWindowController {
         hint.alignment = .center
         errorLabel.alignment = .center
         let content = panel.contentView!
+        DesktopTheme.install(in: content)
         for view in [toolbar, imageView, errorLabel, hint] {
             view.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(view)
@@ -2726,6 +2981,209 @@ private final class ImagePreviewController: NSWindowController {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
+// MARK: - Image editing canvas (coordinates are relative to the oriented image)
+private struct ImageMark {
+    let tool: Int
+    var points: [CGPoint]
+    let width: CGFloat
+    let color: NSColor
+}
+private final class ImageEditCanvas: NSView {
+    override var isFlipped: Bool { true }
+    var image: CGImage?
+    var marks: [ImageMark] = []
+    var tool = 1
+    var brushWidth: CGFloat { tool == 2 ? 3 : 24 }
+    var brushColor: NSColor = .systemRed
+    private var drawing = false
+    var imageRect: CGRect {
+        guard let image else { return .zero }
+        let scale = min(max(1, bounds.width - 24) / CGFloat(image.width), max(1, bounds.height - 24) / CGFloat(image.height))
+        let size = CGSize(width: CGFloat(image.width) * scale, height: CGFloat(image.height) * scale)
+        return CGRect(x: (bounds.width-size.width)/2, y: (bounds.height-size.height)/2, width: size.width, height: size.height)
+    }
+    func load(_ url: URL) {
+        marks = []; drawing = false
+        if let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
+            image = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 16384] as CFDictionary)
+        } else { image = nil }
+        needsDisplay = true
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        guard let image else { return }
+        let rect = imageRect
+        NSImage(cgImage: image, size: .zero).draw(in: rect)
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        context.saveGState(); context.clip(to: rect)
+        context.translateBy(x: rect.minX, y: rect.minY)
+        for mark in marks { drawMark(mark, in: context, width: rect.width, height: rect.height, mask: false) }
+        context.restoreGState()
+    }
+    override func mouseDown(with event: NSEvent) {
+        guard image != nil else { return }
+        let point = convert(event.locationInWindow, from: nil), rect = imageRect
+        guard rect.contains(point) else { return }
+        drawing = true
+        marks.append(ImageMark(tool: tool, points: [normalized(point)], width: brushWidth / rect.width, color: brushColor))
+        needsDisplay = true
+    }
+    override func mouseDragged(with event: NSEvent) {
+        guard drawing, !marks.isEmpty else { return }
+        marks[marks.count-1].points.append(normalized(convert(event.locationInWindow, from: nil)))
+        needsDisplay = true
+    }
+    override func mouseUp(with event: NSEvent) {
+        if drawing { mouseDragged(with: event) }; drawing = false
+    }
+    private func normalized(_ point: CGPoint) -> CGPoint {
+        let r = imageRect
+        return CGPoint(x: min(1, max(0, (point.x-r.minX)/r.width)), y: min(1, max(0, (point.y-r.minY)/r.height)))
+    }
+    private func drawMark(_ mark: ImageMark, in ctx: CGContext, width: CGFloat, height: CGFloat, mask: Bool) {
+        guard let first = mark.points.first, let last = mark.points.last else { return }
+        let color = mask ? NSColor.white : mark.tool == 2 ? mark.color : NSColor.systemBlue.withAlphaComponent(0.32)
+        ctx.setFillColor(color.cgColor); ctx.setStrokeColor(color.cgColor)
+        if mark.tool == 0 {
+            ctx.fill(CGRect(x: min(first.x,last.x)*width, y: min(first.y,last.y)*height,
+                width: max(0.002,abs(first.x-last.x))*width, height: max(0.002,abs(first.y-last.y))*height))
+        } else {
+            ctx.setLineWidth(mark.width * width); ctx.setLineCap(.round); ctx.setLineJoin(.round)
+            ctx.beginPath(); ctx.move(to: CGPoint(x: first.x*width,y: first.y*height))
+            for point in mark.points.dropFirst() { ctx.addLine(to: CGPoint(x: point.x*width,y: point.y*height)) }
+            if mark.points.count == 1 { ctx.fillEllipse(in: CGRect(x: (first.x-mark.width/2)*width, y: first.y*height-mark.width*width/2, width: mark.width*width,height: mark.width*width)) }
+            else { ctx.strokePath() }
+        }
+    }
+    func export(to directory: URL) throws -> (base: URL, mask: URL?, guide: URL?) {
+        guard let image else { throw ImageGenerationService.ImageError("无法读取原图") }
+        let ratio = Double(image.width)/Double(image.height)
+        guard ratio >= 0.125, ratio <= 8 else { throw ImageGenerationService.ImageError("参考图宽高比需要在 1:8 到 8:1 之间") }
+        let area = Double(image.width)*Double(image.height)
+        let scale = sqrt(min(2048*2048, max(512*512, area))/area)
+        let w = max(1,Int(Double(image.width)*scale)), h = max(1,Int(Double(image.height)*scale))
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        func render(_ kind: Int) throws -> URL {
+            let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+            let ctx = NSGraphicsContext(bitmapImageRep: bitmap)!.cgContext
+            ctx.setFillColor((kind == 1 ? NSColor.black : NSColor.white).cgColor); ctx.fill(CGRect(x: 0,y: 0,width: w,height: h))
+            if kind != 1 { ctx.interpolationQuality = .high; ctx.draw(image, in: CGRect(x: 0,y: 0,width: w,height: h)) }
+            ctx.translateBy(x: 0,y: CGFloat(h)); ctx.scaleBy(x: 1,y: -1)
+            if kind == 1 { ctx.setShouldAntialias(false) }
+            if kind != 0 {
+                for mark in marks where kind == 1 || mark.tool == 2 { drawMark(mark,in:ctx,width:CGFloat(w),height:CGFloat(h),mask:kind == 1) }
+            }
+            let file = directory.appendingPathComponent("\(UUID().uuidString)-\(kind).png")
+            guard let data = bitmap.representation(using: .png, properties: [:]) else { throw ImageGenerationService.ImageError("无法导出编辑图片") }
+            try data.write(to: file, options: .atomic); return file
+        }
+        return (try render(0), marks.isEmpty ? nil : try render(1), marks.contains { $0.tool == 2 } ? try render(2) : nil)
+    }
+    func undoMark() { if !marks.isEmpty { marks.removeLast(); needsDisplay = true } }
+    func clearMarks() { marks = []; needsDisplay = true }
+}
+
+private final class ImageEditorView: NSView {
+    let canvas = ImageEditCanvas()
+    private let input = NSTextField(string: "")
+    private let status = NSTextField(wrappingLabelWithString: "")
+    private let tools = NSSegmentedControl(labels: ["框选", "涂抹", "画笔"], trackingMode: .selectOne, target: nil, action: nil)
+    private let quality = NSPopUpButton()
+    private let generate = NSButton(title: "生成修改", target: nil, action: nil)
+    private let color = NSColorWell()
+    var onClose: (() -> Void)?
+    var onPreview: (() -> Void)?
+    var onGenerate: ((JSON) -> Bool)?
+    private(set) var fileURL: URL?
+    init() {
+        super.init(frame: .zero)
+        appearance = NSAppearance(named: .darkAqua)
+        wantsLayer = true
+        DesktopTheme.install(in: self)
+        func iconButton(_ symbol: String, _ label: String, _ action: Selector) -> NSButton {
+            let image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)!
+            let button = NSButton(image: image, target: self, action: action)
+            button.isBordered = false
+            button.toolTip = label
+            button.setAccessibilityLabel(label)
+            button.widthAnchor.constraint(equalToConstant: 26).isActive = true
+            return button
+        }
+        let close = iconButton("xmark", "关闭编辑", #selector(closeEditor))
+        let full = iconButton("arrow.up.left.and.arrow.down.right", "全屏查看", #selector(preview))
+        let undo = iconButton("arrow.uturn.backward", "撤销标注", #selector(undo))
+        let clear = iconButton("trash", "清空标注", #selector(clear))
+        tools.target = self
+        tools.action = #selector(toolChanged)
+        tools.selectedSegment = 1
+        tools.setAccessibilityLabel("标注工具")
+        color.color = .systemRed
+        color.target = self
+        color.action = #selector(colorChanged)
+        color.isHidden = true
+        color.widthAnchor.constraint(equalToConstant: 30).isActive = true
+        let toolbar = NSStackView(views: [close, full, NSView(), tools, color, undo, clear])
+        toolbar.spacing = 5
+        quality.addItems(withTitles: ["1K", "2K", "4K", "8K"])
+        quality.selectItem(withTitle: "1K")
+        let options = NSStackView(views: [NSTextField(labelWithString: "清晰度"),quality,NSTextField(labelWithString: "比例随原图")])
+        input.placeholderString = "描述你希望如何修改这张图…"
+        input.setAccessibilityLabel("图片修改描述")
+        input.cell?.isScrollable = true
+        generate.target = self
+        generate.action = #selector(submit)
+        generate.bezelStyle = .rounded
+        generate.setContentCompressionResistancePriority(.required, for: .horizontal)
+        input.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        input.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        input.target = self
+        input.action = #selector(submit)
+        let composer = NSStackView(views: [input, generate])
+        let rows = NSStackView(views: [toolbar, canvas, options, composer, status])
+        rows.orientation = .vertical
+        rows.alignment = .leading
+        rows.spacing = 10
+        rows.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(rows)
+        for item in [toolbar, canvas, composer, status] {
+            item.widthAnchor.constraint(equalTo: rows.widthAnchor).isActive = true
+        }
+        canvas.heightAnchor.constraint(greaterThanOrEqualToConstant: 160).isActive = true
+        canvas.setContentHuggingPriority(.defaultLow, for: .vertical)
+        NSLayoutConstraint.activate([rows.leadingAnchor.constraint(equalTo: leadingAnchor,constant: 14),rows.trailingAnchor.constraint(equalTo: trailingAnchor,constant: -14),rows.topAnchor.constraint(equalTo: topAnchor,constant: 18),rows.bottomAnchor.constraint(equalTo: bottomAnchor,constant: -14)])
+    }
+    func present(_ url: URL) {
+        fileURL = url
+        canvas.load(url)
+        status.stringValue = canvas.image == nil ? "图片已移动、删除或无法读取。" : ""
+        status.isHidden = canvas.image != nil
+        isHidden = false
+    }
+    @objc private func closeEditor() { onClose?() }
+    @objc private func preview() { onPreview?() }
+    @objc private func toolChanged() {
+        canvas.tool = tools.selectedSegment
+        color.isHidden = canvas.tool != 2
+    }
+    @objc private func colorChanged(_ sender: NSColorWell) { canvas.brushColor = sender.color }
+    @objc private func undo() { canvas.undoMark() }
+    @objc private func clear() { canvas.clearMarks() }
+    @objc private func submit() {
+        status.isHidden = false
+        let text = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { status.stringValue = "请先填写修改描述。"; return }
+        do {
+            let root = FileManager.default.urls(for: .applicationSupportDirectory,in: .userDomainMask)[0].appendingPathComponent("CodexGLM/ImageEdits")
+            let exported = try canvas.export(to: root)
+            var args: JSON = ["prompt": text, "image_paths": [exported.base.path], "quality": quality.titleOfSelectedItem ?? "1K", "size": "auto"]
+            if let mask = exported.mask { args["mask_path"] = mask.path; args["prompt"] = text + "。只修改遮罩区域，保留其余内容。" }
+            if let guide = exported.guide { args["image_paths"] = [exported.base.path,guide.path]; args["prompt"] = (args["prompt"] as! String) + " 第二张为画笔绘制提示，按其颜色与形状修改第一张原图。" }
+            status.stringValue = onGenerate?(args) == true ? "修改要求已发送，结果将在对话中显示。" : "请等待会话连接就绪后重试。"
+        } catch { status.stringValue = error.localizedDescription }
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+}
+
 // MARK: - Main window
 
 private final class UserQuestionCard: NSBox {
@@ -2763,19 +3221,28 @@ private final class UserQuestionCard: NSBox {
             stack.bottomAnchor.constraint(equalTo: contentView!.bottomAnchor)
         ])
         stack.addArrangedSubview(stateLabel)
-        for question in questions {
+        for (index, question) in questions.enumerated() {
+            // AppKit radio buttons in one group must have their own parent view.
+            let section = NSStackView()
+            section.orientation = .vertical
+            section.alignment = .leading
+            section.spacing = 8
+            stack.addArrangedSubview(section)
+            section.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            stack.setCustomSpacing(14, after: section)
             let label = NSTextField(wrappingLabelWithString: stringValue(question["question"]) ?? "")
-            stack.addArrangedSubview(label)
-            label.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            if questions.count > 1 { label.stringValue = "\(index + 1). " + label.stringValue }
+            section.addArrangedSubview(label)
+            label.widthAnchor.constraint(equalTo: section.widthAnchor).isActive = true
             var buttons: [NSButton] = []
             for option in (question["options"] as? [JSON] ?? []).prefix(4) {
                 guard let title = option["label"] as? String else { continue }
                 let button = NSButton(radioButtonWithTitle: title, target: self, action: #selector(selectOption(_:)))
                 button.toolTip = option["description"] as? String
-                button.setButtonType(.switch)
+                button.state = .off
                 button.lineBreakMode = .byTruncatingTail
-                stack.addArrangedSubview(button)
-                button.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor).isActive = true
+                section.addArrangedSubview(button)
+                button.widthAnchor.constraint(lessThanOrEqualTo: section.widthAnchor).isActive = true
                 buttons.append(button)
             }
             optionGroups.append(buttons)
@@ -2783,8 +3250,8 @@ private final class UserQuestionCard: NSBox {
             field.placeholderString = "或自行填写回复"
             field.target = self
             field.action = #selector(submitAnswers)
-            stack.addArrangedSubview(field)
-            field.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            section.addArrangedSubview(field)
+            field.widthAnchor.constraint(equalTo: section.widthAnchor).isActive = true
             fields.append(field)
         }
         sendButton.target = self
@@ -2828,18 +3295,21 @@ private final class UserQuestionCard: NSBox {
     static func testInteractions() {
         let questions: [JSON] = [
             ["id": "style", "question": "沟通方式？", "options": [["label": "简短直接"], ["label": "多解释一点"]]],
-            ["id": "scope", "question": "范围？"]
+            ["id": "scope", "question": "范围？", "options": [["label": "只改当前项目"], ["label": "也更新说明文档"]]]
         ]
         let card = UserQuestionCard(questions: questions)
         var results: [JSON] = []
         card.onSubmit = { answers, _ in results.append(answers); return true }
         card.submit(skip: false)
         precondition(results.isEmpty) // Never submit an implicit default.
-        card.optionGroups[0][0].state = .on
-        card.selectOption(card.optionGroups[0][0])
-        card.fields[1].stringValue = "只改当前项目"
+        card.optionGroups[0][0].performClick(nil)
+        card.optionGroups[1][0].performClick(nil)
+        card.optionGroups[0][1].performClick(nil)
+        precondition(card.optionGroups[0][0].state == .off)
+        precondition(card.optionGroups[0][1].state == .on)
+        precondition(card.optionGroups[1][0].state == .on)
         card.submit(skip: false)
-        precondition((results[0]["style"] as? JSON)?["answers"] as? [String] == ["简短直接"])
+        precondition((results[0]["style"] as? JSON)?["answers"] as? [String] == ["多解释一点"])
         precondition((results[0]["scope"] as? JSON)?["answers"] as? [String] == ["只改当前项目"])
         precondition(!card.sendButton.isEnabled && !card.fields[0].isEnabled)
         card.submit(skip: false)
@@ -2875,9 +3345,28 @@ private final class UserQuestionCard: NSBox {
 }
 
 final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewDelegate, NSSplitViewDelegate {
+    private final class CommandRows {
+        weak var inspector: ActivityRow?
+        weak var conversation: ActivityRow?
+
+        init(inspector: ActivityRow, conversation: ActivityRow) {
+            self.inspector = inspector
+            self.conversation = conversation
+        }
+
+        func setStatus(_ status: ActivityRow.CommandStatus) {
+            inspector?.setCommandStatus(status)
+            conversation?.setCommandStatus(status)
+        }
+    }
+
     private(set) var conversationView: NSView!
     var window: NSWindow?
     private let imagePreviewController = ImagePreviewController()
+    private let imageEditor = ImageEditorView()
+    private weak var inspectorContainer: NSView?
+    private var inspectorContents: [NSView] = []
+    private var imageEditorCollapsedHistory = false
     private let apiSettingsStore = LocalAPISettingsStore()
     private let client = AppServerClient()
     var requestNewTaskWindow: ((URL?) -> Void)?
@@ -2914,17 +3403,19 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
     private var currentAssistantBubble: MessageBubble?
     private weak var latestUserBubble: MessageBubble?
     private var reasoningBubble: ReasoningSummaryView?
-    private var selectedModel = "glm-5.3-flash"
+    private var selectedModel = defaultModel
     private var selectedReasoningEffort = defaultReasoningEffort
+    private var customModels: [String] = []
     private var executionMode: ExecutionMode = .ask
     private var attachments: [URL] = []
     private var pendingDirections: [PendingDirection] = []
     private var pendingDispatchToken: UUID?
     private weak var activeActivityRow: ActivityRow?
     private weak var activeConversationActivityRow: ActivityRow?
-    private var commandActivityRows: [String: ActivityRow] = [:]
+    private var commandActivityRows: [String: CommandRows] = [:]
     private var deferredHistoryEntries: [HistoryDisplayEntry] = []
     private weak var olderMessagesButton: NSButton?
+    private var deferredQuestionPositions: [ObjectIdentifier: Int] = [:]
     private var historyButtons: [HistoryButton] = []
     private var historyHeaders: [String: ProjectHistoryHeader] = [:]
     private let emptyHistoryLabel = RoundedLabel("暂无历史会话", color: .tertiaryLabelColor, size: 11)
@@ -2936,27 +3427,31 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
     private let maximumExtractedDocumentBytes = 8 * 1024 * 1024
     private var isShowingWelcome = false
 
-    private let projectLabel = RoundedLabel("尚未选择项目", color: .secondaryLabelColor, size: 12)
-    private let headerProject = RoundedLabel("筑手", color: .labelColor, size: 16, weight: .semibold)
-    private let headerModel = RoundedLabel("模型：glm-5.3-flash", color: .secondaryLabelColor, size: 12)
+    private let workspaceButton = NSButton(title: "选择项目文件夹", target: nil, action: nil)
+    private let sidebarToggleButton = NSButton(title: "", target: nil, action: nil)
+    private let collapsedSidebarButton = NSButton(title: "", target: nil, action: nil)
+    private var headerTitleLeading: NSLayoutConstraint?
+    private weak var mainSplitView: NSSplitView?
+    private var sidebarCollapsed = false
+    private let headerProject = RoundedLabel("AI筑手", color: .labelColor, size: 16, weight: .semibold)
+    private let headerModel = RoundedLabel("", color: .secondaryLabelColor, size: 12)
     private weak var apiSettingsButton: NSButton?
-    private let inspectorModel = RoundedLabel("GLM 5.3 Flash\nResponses API · 官方 App Server", color: .secondaryLabelColor, size: 11)
+    private let inspectorModel = RoundedLabel("", color: .secondaryLabelColor, size: 11)
     private let statusLabel = RoundedLabel("● 未连接", color: .systemOrange, size: 12)
     private var questionCards: [String: UserQuestionCard] = [:]
     private let pendingQuestionsButton = NSButton(title: "待回答", target: nil, action: nil)
     private let messagesStack = NSStackView()
     private let activitiesStack = NSStackView()
     private let historyStack = NSStackView()
-    private let chatScroll = NSScrollView()
-    private let activityScroll = NSScrollView()
+    private let chatScroll = ConversationScrollView()
+    private let activityScroll = ConversationScrollView()
     private let composer = AttachmentTextView()
     private let composerScroll = NSScrollView()
     private let inputBox = AttachmentDropBox()
     private let addButton = NSButton(title: "+", target: nil, action: nil)
     private let attachmentCardsScroll = NSScrollView()
     private let attachmentCardsStack = NSStackView()
-    private let modelPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-    private let reasoningPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let modelSelector = NSPopUpButton(frame: .zero, pullsDown: true)
     private let permissionPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private var composerTopConstraint: NSLayoutConstraint?
     private var inputBoxHeightConstraint: NSLayoutConstraint?
@@ -3007,6 +3502,17 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         if let path = ProcessInfo.processInfo.environment["CODEX_GLM_IMAGE_PREVIEW_TEST_PATH"] {
             appendMessage(role: "你", text: "查看建模过程中的截图")
             appServerDidReceiveActivity("查看图片", detail: path, isError: false)
+            if let snapshot = ProcessInfo.processInfo.environment["ZHUSHOU_IMAGE_EDITOR_SNAPSHOT"] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                    guard let self else { return }
+                    self.showImageEditor(URL(fileURLWithPath: path))
+                    self.conversationView.layoutSubtreeIfNeeded()
+                    if let bitmap = self.conversationView.bitmapImageRepForCachingDisplay(in: self.conversationView.bounds) {
+                        self.conversationView.cacheDisplay(in: self.conversationView.bounds,to: bitmap)
+                        try? bitmap.representation(using: .png,properties: [:])?.write(to: URL(fileURLWithPath: snapshot))
+                    }
+                }
+            }
             return
         }
         if let documentPath = ProcessInfo.processInfo.environment["CODEX_GLM_DOCUMENT_TEST_PATH"] {
@@ -3111,6 +3617,9 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         let renderElapsed = CFAbsoluteTimeGetCurrent() - renderStarted
         let patchOutput = "/bin/zsh -lc 'apply_patch <<PATCH'\n" + String(repeating: "+ update public/sam/app.js with a long line of patch output\n", count: 70)
         appendConversationActivity("准备执行命令", detail: patchOutput, error: false)
+        appendMessage(role: "Agent", text: "配置已更新，正在检查结果。")
+        isBusy = true
+        appServerDidUpdateCommand(itemID: "layout-test-command", command: "检查项目配置", output: "", completed: false)
         if let window {
             var frame = window.frame
             frame.size = NSSize(width: 980, height: 650)
@@ -3120,6 +3629,8 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
             guard let self, let window = self.window else { return }
             self.conversationView.layoutSubtreeIfNeeded()
             let fitting = self.conversationView.fittingSize
+            self.chatScroll.cancelScheduledScroll()
+            self.scrollChatToBottom(force: true)
             NSLog("CodexGLM layout test: frame=%.0fx%.0f min=%.0fx%.0f fitting=%.0fx%.0f",
                   window.frame.width, window.frame.height,
                   window.minSize.width, window.minSize.height,
@@ -3141,7 +3652,11 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         content.wantsLayer = true
         content.layer?.backgroundColor = NSColor(calibratedWhite: 0.055, alpha: 1).cgColor
 
+        DesktopTheme.install(in: content)
+        window?.backgroundColor = DesktopTheme.navy
+        window?.titlebarAppearsTransparent = true
         let root = NSSplitView()
+        mainSplitView = root
         root.isVertical = true
         root.dividerStyle = .thin
         root.delegate = self
@@ -3172,7 +3687,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
     func splitView(_ splitView: NSSplitView,
                    constrainMinCoordinate proposedMinimumPosition: CGFloat,
         ofSubviewAt dividerIndex: Int) -> CGFloat {
-        if dividerIndex == 0 { return max(proposedMinimumPosition, 190) }
+        if dividerIndex == 0 { return sidebarCollapsed ? 0 : max(proposedMinimumPosition, 190) }
         let leftWidth = splitView.subviews.first?.frame.maxX ?? 190
         return max(proposedMinimumPosition, leftWidth + 450)
     }
@@ -3185,19 +3700,30 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
     }
 
     private func makeSidebar() -> NSView {
-        let view = panel()
-        let logo = RoundedLabel("筑手", color: .white, size: 22, weight: .bold)
-        let current = RoundedLabel("当前项目", color: .secondaryLabelColor, size: 11, weight: .medium)
-        let choose = button("选择项目文件夹…", action: #selector(selectProject))
-        choose.controlSize = .large
-        removeProjectButton.target = self
-        removeProjectButton.action = #selector(removeProject)
-        removeProjectButton.bezelStyle = .rounded
-        removeProjectButton.isEnabled = false
-        removeProjectButton.translatesAutoresizingMaskIntoConstraints = false
+        let view = NSView()
+        let logo = RoundedLabel("AI筑手", color: .white, size: 22, weight: .bold)
+        let brandRow = NSView()
+        brandRow.translatesAutoresizingMaskIntoConstraints = false
+        brandRow.addSubview(logo)
+        sidebarToggleButton.target = self
+        sidebarToggleButton.action = #selector(toggleSidebar)
+        sidebarToggleButton.image = NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: "收起侧栏")
+        sidebarToggleButton.imagePosition = .imageOnly
+        sidebarToggleButton.setAccessibilityLabel("收起侧栏")
+        sidebarToggleButton.bezelStyle = .texturedRounded
+        sidebarToggleButton.toolTip = "收起侧栏"
+        sidebarToggleButton.translatesAutoresizingMaskIntoConstraints = false
+        brandRow.addSubview(sidebarToggleButton)
+        NSLayoutConstraint.activate([
+            logo.leadingAnchor.constraint(equalTo: brandRow.leadingAnchor),
+            logo.centerYAnchor.constraint(equalTo: brandRow.centerYAnchor),
+            sidebarToggleButton.trailingAnchor.constraint(equalTo: brandRow.trailingAnchor),
+            sidebarToggleButton.centerYAnchor.constraint(equalTo: brandRow.centerYAnchor),
+            sidebarToggleButton.widthAnchor.constraint(equalToConstant: 28),
+            sidebarToggleButton.heightAnchor.constraint(equalToConstant: 28)
+        ])
         let newTask = button("＋ 新建任务", action: #selector(newTask))
         newTask.bezelStyle = .rounded
-        let online = RoundedLabel("● App Server", color: .systemGreen, size: 12, weight: .medium)
         let historyTitle = RoundedLabel("历史会话", color: .secondaryLabelColor, size: 11, weight: .medium)
         historyStack.orientation = .vertical
         historyStack.alignment = .leading
@@ -3216,7 +3742,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         historyScroll.translatesAutoresizingMaskIntoConstraints = false
         let historyFitsViewport = historyDocument.heightAnchor.constraint(equalTo: historyScroll.contentView.heightAnchor)
         historyFitsViewport.priority = .defaultLow
-        let stack = NSStackView(views: [logo, spacer(14), current, projectLabel, choose, removeProjectButton, spacer(12), newTask, spacer(12), online, historyTitle, historyScroll])
+        let stack = NSStackView(views: [brandRow, spacer(6), newTask, spacer(6), historyTitle, historyScroll])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.distribution = .fill
@@ -3228,10 +3754,9 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
             stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -18),
             stack.topAnchor.constraint(equalTo: view.topAnchor, constant: 24),
             stack.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -14),
-            choose.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            removeProjectButton.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            brandRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            brandRow.heightAnchor.constraint(equalToConstant: 32),
             newTask.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            projectLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
             historyScroll.widthAnchor.constraint(equalTo: stack.widthAnchor),
             historyScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 160),
             historyDocument.widthAnchor.constraint(equalTo: historyScroll.contentView.widthAnchor),
@@ -3245,7 +3770,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
     }
 
     private func makeMainColumn() -> NSView {
-        let view = panel()
+        let view = NSView()
         let header = NSView()
         header.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(header)
@@ -3269,6 +3794,16 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         headerModel.lineBreakMode = .byTruncatingTail
         headerModel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         header.addSubview(titleStack)
+        collapsedSidebarButton.target = self
+        collapsedSidebarButton.action = #selector(toggleSidebar)
+        collapsedSidebarButton.image = NSImage(systemSymbolName: "sidebar.right", accessibilityDescription: "展开侧栏")
+        collapsedSidebarButton.imagePosition = .imageOnly
+        collapsedSidebarButton.setAccessibilityLabel("展开侧栏")
+        collapsedSidebarButton.bezelStyle = .texturedRounded
+        collapsedSidebarButton.toolTip = "展开侧栏"
+        collapsedSidebarButton.isHidden = true
+        collapsedSidebarButton.translatesAutoresizingMaskIntoConstraints = false
+        header.addSubview(collapsedSidebarButton)
         headerProject.widthAnchor.constraint(equalTo: titleStack.widthAnchor).isActive = true
         headerModel.widthAnchor.constraint(equalTo: titleStack.widthAnchor).isActive = true
         let settings = button("设置 API", action: #selector(editAPIKey))
@@ -3290,17 +3825,24 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
             header.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -28),
             header.topAnchor.constraint(equalTo: view.topAnchor, constant: 18),
             header.heightAnchor.constraint(equalToConstant: 45),
-            titleStack.leadingAnchor.constraint(equalTo: header.leadingAnchor),
+            collapsedSidebarButton.leadingAnchor.constraint(equalTo: header.leadingAnchor),
+            collapsedSidebarButton.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+            collapsedSidebarButton.widthAnchor.constraint(equalToConstant: 28),
+            collapsedSidebarButton.heightAnchor.constraint(equalToConstant: 28),
             titleStack.centerYAnchor.constraint(equalTo: header.centerYAnchor),
             titleStack.trailingAnchor.constraint(equalTo: headerActions.leadingAnchor, constant: -20),
             headerActions.trailingAnchor.constraint(equalTo: header.trailingAnchor),
             headerActions.centerYAnchor.constraint(equalTo: header.centerYAnchor)
         ])
+        headerTitleLeading = titleStack.leadingAnchor.constraint(equalTo: header.leadingAnchor)
+        headerTitleLeading?.isActive = true
 
         chatScroll.hasVerticalScroller = true
         chatScroll.drawsBackground = false
         chatScroll.translatesAutoresizingMaskIntoConstraints = false
-        let document = NSView()
+        NotificationCenter.default.addObserver(chatScroll, selector: #selector(ConversationScrollView.cancelScheduledScroll),
+                                               name: NSScrollView.willStartLiveScrollNotification, object: chatScroll)
+        let document = FlippedDocumentView()
         document.translatesAutoresizingMaskIntoConstraints = false
         chatScroll.documentView = document
         messagesStack.orientation = .vertical
@@ -3326,17 +3868,28 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         inputBox.boxType = .custom
         inputBox.borderType = .lineBorder
         inputBox.borderColor = NSColor(calibratedWhite: 0.22, alpha: 1)
-        inputBox.fillColor = NSColor(calibratedWhite: 0.10, alpha: 1)
+        inputBox.fillColor = NSColor(srgbRed: 0.08, green: 0.12, blue: 0.18, alpha: 0.94)
         inputBox.cornerRadius = 12
         inputBox.onDropFiles = { [weak self] urls in self?.addAttachments(urls) }
         inputBox.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(inputBox)
 
+        workspaceButton.target = self
+        workspaceButton.action = #selector(selectProject)
+        workspaceButton.bezelStyle = .rounded
+        workspaceButton.controlSize = .small
+        workspaceButton.image = NSImage(systemSymbolName: "folder", accessibilityDescription: "选择项目文件夹")
+        workspaceButton.imagePosition = .imageLeading
+        workspaceButton.toolTip = "选择项目工作区"
+        workspaceButton.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(workspaceButton)
+        updateWorkspaceButton()
+
         pendingDirectionBar.titlePosition = .noTitle
         pendingDirectionBar.boxType = .custom
         pendingDirectionBar.borderType = .lineBorder
         pendingDirectionBar.borderColor = NSColor(calibratedWhite: 0.25, alpha: 1)
-        pendingDirectionBar.fillColor = NSColor(calibratedWhite: 0.12, alpha: 1)
+        pendingDirectionBar.fillColor = DesktopTheme.surface
         pendingDirectionBar.cornerRadius = 8
         pendingDirectionBar.isHidden = true
         pendingDirectionBar.translatesAutoresizingMaskIntoConstraints = false
@@ -3450,31 +4003,13 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         attachmentCardsScroll.translatesAutoresizingMaskIntoConstraints = false
         inputBox.contentView!.addSubview(attachmentCardsScroll)
 
-        modelPopup.addItems(withTitles: availableModels.map(\.title))
-        for (index, model) in availableModels.enumerated() { modelPopup.item(at: index)?.representedObject = model.id }
-        modelPopup.target = self
-        modelPopup.action = #selector(modelChanged(_:))
-        modelPopup.bezelStyle = .rounded
-        modelPopup.controlSize = .regular
-        modelPopup.font = .systemFont(ofSize: 12, weight: .medium)
-        modelPopup.imagePosition = .imageLeading
-        for item in modelPopup.itemArray {
-            item.image = NSImage(systemSymbolName: "cpu", accessibilityDescription: nil)
-        }
-        modelPopup.toolTip = "选择下一轮使用的模型"
-        modelPopup.translatesAutoresizingMaskIntoConstraints = false
-        inputBox.contentView!.addSubview(modelPopup)
-        reasoningPopup.addItems(withTitles: reasoningEffortOptions.map(\.title))
-        reasoningPopup.target = self
-        reasoningPopup.action = #selector(reasoningEffortChanged(_:))
-        reasoningPopup.bezelStyle = .rounded
-        reasoningPopup.controlSize = .regular
-        reasoningPopup.font = .systemFont(ofSize: 12, weight: .medium)
-        reasoningPopup.imagePosition = .imageLeading
-        reasoningPopup.itemArray.forEach { $0.image = NSImage(systemSymbolName: "brain", accessibilityDescription: nil) }
-        reasoningPopup.toolTip = "选择下一轮的推理程度"
-        reasoningPopup.translatesAutoresizingMaskIntoConstraints = false
-        inputBox.contentView!.addSubview(reasoningPopup)
+        modelSelector.bezelStyle = .rounded
+        modelSelector.controlSize = .regular
+        modelSelector.font = .systemFont(ofSize: 12, weight: .medium)
+        modelSelector.lineBreakMode = .byTruncatingMiddle
+        modelSelector.translatesAutoresizingMaskIntoConstraints = false
+        inputBox.contentView!.addSubview(modelSelector)
+        updateModelLabels()
         sendButton.target = self
         sendButton.action = #selector(sendMessage)
         sendButton.title = ""
@@ -3509,7 +4044,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
             chatScroll.bottomAnchor.constraint(equalTo: pendingDirectionBar.topAnchor, constant: -8),
             pendingDirectionBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
             pendingDirectionBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24),
-            pendingDirectionBar.bottomAnchor.constraint(equalTo: inputBox.topAnchor, constant: -8),
+            pendingDirectionBar.bottomAnchor.constraint(equalTo: workspaceButton.topAnchor, constant: -7),
             pendingDirectionHeight!,
             pendingDirectionLabel.leadingAnchor.constraint(equalTo: pendingDirectionBar.contentView!.leadingAnchor, constant: 12),
             pendingDirectionLabel.topAnchor.constraint(equalTo: pendingDirectionBar.contentView!.topAnchor, constant: 10),
@@ -3523,6 +4058,10 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
             inputBox.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
             inputBox.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24),
             inputBox.bottomAnchor.constraint(equalTo: hint.topAnchor, constant: -8),
+            workspaceButton.leadingAnchor.constraint(equalTo: inputBox.leadingAnchor),
+            workspaceButton.trailingAnchor.constraint(lessThanOrEqualTo: inputBox.trailingAnchor),
+            workspaceButton.bottomAnchor.constraint(equalTo: inputBox.topAnchor, constant: -7),
+            workspaceButton.heightAnchor.constraint(equalToConstant: 26),
             inputBoxHeightConstraint!,
             composerScroll.leadingAnchor.constraint(equalTo: inputBox.contentView!.leadingAnchor, constant: 12),
             composerTopConstraint!,
@@ -3540,14 +4079,10 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
             attachmentCardsScroll.trailingAnchor.constraint(equalTo: inputBox.contentView!.trailingAnchor, constant: -12),
             attachmentCardsScroll.topAnchor.constraint(equalTo: inputBox.contentView!.topAnchor, constant: 9),
             attachmentCardsScroll.heightAnchor.constraint(equalToConstant: 80),
-            reasoningPopup.trailingAnchor.constraint(equalTo: sendButton.leadingAnchor, constant: -8),
-            reasoningPopup.centerYAnchor.constraint(equalTo: addButton.centerYAnchor),
-            reasoningPopup.widthAnchor.constraint(equalToConstant: 68),
-            reasoningPopup.heightAnchor.constraint(equalToConstant: 32),
-            modelPopup.trailingAnchor.constraint(equalTo: reasoningPopup.leadingAnchor, constant: -7),
-            modelPopup.centerYAnchor.constraint(equalTo: addButton.centerYAnchor),
-            modelPopup.widthAnchor.constraint(equalToConstant: 174),
-            modelPopup.heightAnchor.constraint(equalToConstant: 32),
+            modelSelector.trailingAnchor.constraint(equalTo: sendButton.leadingAnchor, constant: -8),
+            modelSelector.centerYAnchor.constraint(equalTo: addButton.centerYAnchor),
+            modelSelector.widthAnchor.constraint(equalToConstant: 214),
+            modelSelector.heightAnchor.constraint(equalToConstant: 32),
             sendButton.trailingAnchor.constraint(equalTo: inputBox.contentView!.trailingAnchor, constant: -12),
             sendButton.centerYAnchor.constraint(equalTo: addButton.centerYAnchor),
             sendButton.widthAnchor.constraint(equalToConstant: 34),
@@ -3565,8 +4100,22 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         return view
     }
 
+    @objc private func toggleSidebar() {
+        guard let split = mainSplitView else { return }
+        sidebarCollapsed.toggle()
+        split.setPosition(sidebarCollapsed ? 0 : 250, ofDividerAt: 0)
+        sidebarToggleButton.isHidden = sidebarCollapsed
+        collapsedSidebarButton.isHidden = !sidebarCollapsed
+        headerTitleLeading?.constant = sidebarCollapsed ? 38 : 0
+    }
+
+    private func updateWorkspaceButton() {
+        let title = workspaceURL?.lastPathComponent ?? "选择项目文件夹"
+        workspaceButton.title = title.isEmpty ? "选择项目文件夹" : title
+    }
+
     private func makeInspector() -> NSView {
-        let view = panel()
+        let view = NSView()
         let title = RoundedLabel("本轮工作", color: .labelColor, size: 15, weight: .semibold)
         let separator = NSBox()
         separator.boxType = .separator
@@ -3582,6 +4131,8 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         activityScroll.hasVerticalScroller = true
         activityScroll.drawsBackground = false
         activityScroll.translatesAutoresizingMaskIntoConstraints = false
+        NotificationCenter.default.addObserver(activityScroll, selector: #selector(ConversationScrollView.cancelScheduledScroll),
+                                               name: NSScrollView.willStartLiveScrollNotification, object: activityScroll)
         view.addSubview(activityScroll)
         let document = FlippedDocumentView()
         document.translatesAutoresizingMaskIntoConstraints = false
@@ -3612,14 +4163,51 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
             activitiesStack.topAnchor.constraint(equalTo: document.topAnchor),
             activitiesStack.bottomAnchor.constraint(lessThanOrEqualTo: document.bottomAnchor)
         ])
+        inspectorContainer = view
+        inspectorContents = view.subviews
+        imageEditor.translatesAutoresizingMaskIntoConstraints = false
+        imageEditor.isHidden = true
+        view.addSubview(imageEditor)
+        NSLayoutConstraint.activate([imageEditor.leadingAnchor.constraint(equalTo: view.leadingAnchor),imageEditor.trailingAnchor.constraint(equalTo: view.trailingAnchor),imageEditor.topAnchor.constraint(equalTo: view.topAnchor),imageEditor.bottomAnchor.constraint(equalTo: view.bottomAnchor)])
+        imageEditor.onClose = { [weak self] in
+            self?.imageEditor.isHidden = true
+            self?.inspectorContents.forEach { $0.isHidden = false }
+            guard let self else { return }
+            if self.imageEditorCollapsedHistory && self.sidebarCollapsed { self.toggleSidebar() }
+            self.imageEditorCollapsedHistory = false
+            if let split = self.inspectorContainer?.superview as? NSSplitView {
+                split.setPosition(max(760,split.bounds.width-320),ofDividerAt: 1)
+            }
+        }
+        imageEditor.onPreview = { [weak self] in
+            guard let self, let url = self.imageEditor.fileURL else { return }
+            self.imagePreviewController.present(url,from: self.window)
+        }
+        imageEditor.onGenerate = { [weak self] args in
+            guard let self, let data = try? JSONSerialization.data(withJSONObject: args,options: [.sortedKeys]),
+                  let json = String(data: data,encoding: .utf8), self.client.canSendTurn || self.isBusy else { return false }
+            let text = "[筑手图片编辑] 请立即调用 generate_image，严格使用以下参数（不要改动原图路径或遮罩）；若旧会话schema没有这些字段，把以下完整JSON字符串放入prompt参数，客户端会解析：\n" + json
+            let items: [JSON] = [["type": "text", "text": text]]
+            if self.isBusy { self.queuePendingDirection(items: items,displayText: "图片修改：" + (args["prompt"] as? String ?? ""),imageURLs: []) }
+            else {
+                self.appendUserSubmission(text: "图片修改：" + (args["prompt"] as? String ?? ""),imageURLs: [])
+                self.client.sendTurn(items,model: self.selectedModel)
+            }
+            return true
+        }
         return view
     }
 
-    private func panel() -> NSView {
-        let view = NSView()
-        view.wantsLayer = true
-        view.layer?.backgroundColor = NSColor(calibratedWhite: 0.075, alpha: 1).cgColor
-        return view
+    private func showImageEditor(_ url: URL) {
+        if imageEditor.isHidden && !sidebarCollapsed {
+            imageEditorCollapsedHistory = true
+            toggleSidebar()
+        }
+        inspectorContents.forEach { $0.isHidden = true }
+        imageEditor.present(url)
+        if let split = inspectorContainer?.superview as? NSSplitView {
+            split.setPosition(max(540, split.bounds.width * 0.36), ofDividerAt: 1)
+        }
     }
 
     private func spacer(_ height: CGFloat) -> NSView {
@@ -3646,24 +4234,60 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         return menu
     }
 
-    @objc private func modelChanged(_ sender: NSPopUpButton) {
-        guard sender.indexOfSelectedItem >= 0 else { return }
-        selectedModel = sender.selectedItem?.representedObject as? String ?? availableModels[sender.indexOfSelectedItem].id
+    private func makeModelSelectorMenu(buttonTitle: String) -> NSMenu {
+        let menu = NSMenu(title: "模型与推理强度")
+        // A native pull-down uses its first item as the button's label.
+        menu.addItem(withTitle: buttonTitle, action: nil, keyEquivalent: "")
+        func addOptions(_ options: [(id: String, title: String)], selected: String, action: Selector) {
+            for option in options {
+                let item = NSMenuItem(title: option.title, action: action, keyEquivalent: "")
+                item.target = self
+                item.representedObject = option.id
+                item.state = option.id == selected ? .on : .off
+                menu.addItem(item)
+            }
+        }
+        menu.addItem(.sectionHeader(title: "选择模型"))
+        addOptions(availableModels + customModels.map { (id: $0, title: $0) },
+                   selected: selectedModel, action: #selector(modelChanged(_:)))
+        menu.addItem(.separator())
+        menu.addItem(.sectionHeader(title: "推理强度"))
+        addOptions(reasoningEffortOptions, selected: selectedReasoningEffort,
+                   action: #selector(reasoningEffortChanged(_:)))
+        return menu
+    }
+
+    @objc private func modelChanged(_ sender: NSMenuItem) {
+        guard let model = sender.representedObject as? String, model != selectedModel else { return }
+        selectedModel = model
         UserDefaults.standard.set(selectedModel, forKey: "selectedModel")
         client.selectModel(selectedModel)
         updateModelLabels()
         appendActivity("已切换模型", detail: "下一轮使用 \(selectedModel)", error: false)
     }
 
-    @objc private func reasoningEffortChanged(_ sender: NSPopUpButton) {
-        guard sender.indexOfSelectedItem >= 0 else { return }
-        selectedReasoningEffort = reasoningEffortOptions[sender.indexOfSelectedItem].id
+    @objc private func reasoningEffortChanged(_ sender: NSMenuItem) {
+        guard let effort = sender.representedObject as? String, effort != selectedReasoningEffort else { return }
+        selectedReasoningEffort = effort
         UserDefaults.standard.set(selectedReasoningEffort, forKey: "reasoningEffort")
         client.selectReasoningEffort(selectedReasoningEffort)
-        appendActivity("已切换推理程度", detail: "\(reasoningEffortOptions[sender.indexOfSelectedItem].title) · 下一轮生效", error: false)
+        updateModelSelectorTitle()
+        appendActivity("已切换推理程度", detail: "\(sender.title) · 下一轮生效", error: false)
+    }
+
+    private func updateModelSelectorTitle() {
+        let model = availableModels.first { $0.id == selectedModel }?.title ?? selectedModel
+        let effort = reasoningEffortOptions.first { $0.id == selectedReasoningEffort }?.title ?? selectedReasoningEffort
+        modelSelector.menu = makeModelSelectorMenu(buttonTitle: "\(model) · \(effort)")
+        modelSelector.synchronizeTitleAndSelectedItem()
+        modelSelector.toolTip = "模型：\(model) · 推理强度：\(effort)"
     }
 
     private func updateModelLabels() {
+        if !availableModels.contains(where: { $0.id == selectedModel }) && !customModels.contains(selectedModel) {
+            customModels.append(selectedModel)
+        }
+        updateModelSelectorTitle()
         headerModel.stringValue = "模型：\(selectedModel)"
         inspectorModel.stringValue = "\(selectedModel)\nResponses API · 官方 App Server"
     }
@@ -4036,12 +4660,15 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
     }
 
     private func showWelcome() {
+        chatScroll.cancelScheduledScroll()
+        chatScroll.contentView.scroll(to: .zero)
         messagesStack.arrangedSubviews.forEach { messagesStack.removeArrangedSubview($0); $0.removeFromSuperview() }
         latestUserBubble = nil
         deferredHistoryEntries.removeAll()
+        deferredQuestionPositions.removeAll()
         olderMessagesButton = nil
         isShowingWelcome = true
-        let title = RoundedLabel("和筑手一起完成任务", color: .labelColor, size: 25, weight: .semibold)
+        let title = RoundedLabel("和AI筑手一起完成任务", color: .labelColor, size: 25, weight: .semibold)
         messagesStack.addArrangedSubview(title)
     }
 
@@ -4055,20 +4682,9 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         client.executionMode = executionMode
         permissionPopup.selectItem(at: executionMode == .full ? 1 : 0)
         permissionPopup.contentTintColor = executionMode == .full ? .systemOrange : nil
-        let savedModel = UserDefaults.standard.string(forKey: "selectedModel") ?? "glm-5.3-flash"
-        selectedModel = !savedModel.isEmpty && !savedModel.contains(where: { $0.isWhitespace }) ? savedModel : "glm-5.3-flash"
-        if let index = availableModels.firstIndex(where: { $0.id == selectedModel }) {
-            modelPopup.selectItem(at: index)
-        } else {
-            modelPopup.addItem(withTitle: selectedModel)
-            modelPopup.lastItem?.representedObject = selectedModel
-            modelPopup.select(modelPopup.lastItem)
-        }
+        selectedModel = restoreSelectedModel(from: .standard)
         let savedEffort = UserDefaults.standard.string(forKey: "reasoningEffort") ?? defaultReasoningEffort
         selectedReasoningEffort = reasoningEffortOptions.contains(where: { $0.id == savedEffort }) ? savedEffort : defaultReasoningEffort
-        if let index = reasoningEffortOptions.firstIndex(where: { $0.id == selectedReasoningEffort }) {
-            reasoningPopup.selectItem(at: index)
-        }
         updateModelLabels()
         UserDefaults.standard.removeObject(forKey: "workspacePath")
         if let startupWorkspaceURL { setWorkspace(startupWorkspaceURL) }
@@ -4255,7 +4871,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         client.resumeThread(sender.historyThreadID)
         statusLabel.stringValue = "● 正在恢复"
         statusLabel.textColor = .systemOrange
-        showHistoryLoading(title: sender.title.trimmingCharacters(in: .whitespaces))
+        showHistoryLoading(title: sender.fullTitle)
         appendActivity("正在恢复历史会话", detail: sender.title.trimmingCharacters(in: .whitespaces), error: false)
     }
 
@@ -4316,7 +4932,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
     private func setWorkspace(_ url: URL) {
         workspaceURL = url
         let name = url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
-        projectLabel.stringValue = name
+        updateWorkspaceButton()
         setHeaderTitle(name)
         removeProjectButton.isEnabled = true
     }
@@ -4356,7 +4972,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
 
     private func clearWorkspaceSelection() {
         workspaceURL = nil
-        projectLabel.stringValue = "未选择项目"
+        updateWorkspaceButton()
         setHeaderTitle("通用会话")
         removeProjectButton.isEnabled = false
         UserDefaults.standard.removeObject(forKey: "workspacePath")
@@ -4381,6 +4997,8 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         content.blendingMode = .withinWindow
         content.state = .active
         sheet.contentView = content
+        sheet.backgroundColor = DesktopTheme.navy
+        DesktopTheme.install(in: content)
 
         let icon = NSImageView()
         icon.image = NSImage(systemSymbolName: "network", accessibilityDescription: "API")
@@ -4538,13 +5156,6 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         UserDefaults.standard.set(origin, forKey: "apiOrigin")
         selectedModel = model
         UserDefaults.standard.set(model, forKey: "selectedModel")
-        if let item = modelPopup.itemArray.first(where: { $0.representedObject as? String == model }) {
-            modelPopup.select(item)
-        } else {
-            modelPopup.addItem(withTitle: model)
-            modelPopup.lastItem?.representedObject = model
-            modelPopup.select(modelPopup.lastItem)
-        }
         client.selectModel(model)
         updateModelLabels()
         closeAPISettings()
@@ -4604,6 +5215,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         clearAttachments()
         clearPendingDirection()
         stopActivityMarquee()
+        stopCommandHighlights(clear: true)
         showWelcome()
         statusLabel.stringValue = "● 未连接"
         statusLabel.textColor = .systemOrange
@@ -4655,6 +5267,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         appendActivity("任务已暂停", detail: "点击开始后自动继续当前任务", error: false)
         appendConversationActivity("任务已暂停", detail: "正在恢复连接", error: false)
         stopActivityMarquee()
+        stopCommandHighlights()
         client.interruptTurn()
     }
 
@@ -4677,6 +5290,11 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         activeConversationActivityRow = nil
     }
 
+    private func stopCommandHighlights(clear: Bool = false) {
+        commandActivityRows.values.forEach { $0.setStatus(.interrupted) }
+        if clear { commandActivityRows.removeAll() }
+    }
+
     func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         guard commandSelector == #selector(NSResponder.insertNewline(_:)) else { return false }
         if NSApp.currentEvent?.modifierFlags.contains(.shift) == true {
@@ -4688,7 +5306,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
     }
 
     private func appendMessage(role: String, text: String, resetWelcome: Bool = true) {
-        let shouldFollow = isChatNearBottom()
+        let shouldFollow = isShowingWelcome || isChatNearBottom()
         if resetWelcome && isShowingWelcome {
             messagesStack.arrangedSubviews.forEach { messagesStack.removeArrangedSubview($0); $0.removeFromSuperview() }
             isShowingWelcome = false
@@ -4731,7 +5349,6 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         row.widthAnchor.constraint(equalTo: messagesStack.widthAnchor).isActive = true
         image.widthAnchor.constraint(lessThanOrEqualTo: row.widthAnchor).isActive = true
         scrollChatToBottom(force: shouldFollow)
-        stabilizeMainWindowFrame()
     }
 
     private func makeMessageRow(role: String, text: String, retryEnabled: Bool = false) -> NSStackView {
@@ -4739,7 +5356,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         row.orientation = .vertical
         row.alignment = role == "你" ? .trailing : .leading
         row.spacing = 5
-        let name = RoundedLabel(role == "你" ? "你" : "Agent", color: role == "你" ? .systemBlue : .systemGreen, size: 12, weight: .medium)
+        let name = RoundedLabel(role == "你" ? "你" : "AI筑手", color: role == "你" ? .systemBlue : .systemGreen, size: 12, weight: .medium)
         let bubble = MessageBubble(role: role, text: text)
         if role == "你" {
             if retryEnabled {
@@ -4858,6 +5475,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
     }
 
     private func renderHistory(_ entries: [HistoryDisplayEntry]) {
+        chatScroll.cancelScheduledScroll()
         messagesStack.arrangedSubviews.forEach { messagesStack.removeArrangedSubview($0); $0.removeFromSuperview() }
         currentAssistantBubble = nil
         latestUserBubble = nil
@@ -4869,6 +5487,8 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
             if case .message(let role, _) = entry { return role == "你" }
             return false
         }
+        deferredQuestionPositions.removeAll()
+        olderMessagesButton = nil
         deferredHistoryEntries = Array(entries[..<visibleStart])
         if !deferredHistoryEntries.isEmpty { insertOlderMessagesButton(at: 0) }
         for index in visibleStart..<entries.count {
@@ -4878,8 +5498,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         }
 
         if entries.isEmpty { showWelcome() }
-        DispatchQueue.main.async { [weak self] in self?.scrollChatToBottom(force: true) }
-        stabilizeMainWindowFrame()
+        scrollChatToBottom(force: true)
     }
 
     private func insertHistoryEntry(_ entry: HistoryDisplayEntry, at index: Int, retryEnabled: Bool = false) {
@@ -4905,12 +5524,6 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
             messagesStack.insertArrangedSubview(row, at: index)
             row.widthAnchor.constraint(equalTo: messagesStack.widthAnchor).isActive = true
         case .userImage(let url):
-            guard NSImage(contentsOf: url) != nil else {
-                let row = ActivityRow(title: "图片文件已失效", detail: url.path, error: false)
-                messagesStack.insertArrangedSubview(row, at: index)
-                row.widthAnchor.constraint(equalTo: messagesStack.widthAnchor).isActive = true
-                return
-            }
             let row = NSStackView()
             row.orientation = .vertical
             row.alignment = .centerX
@@ -4930,16 +5543,16 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         let image = GeneratedImageView(fileURL: archivedImageURL(url), isUserImage: isUserImage)
         image.onViewImage = { [weak self] url in
             guard let self else { return }
-            self.imagePreviewController.present(url, from: self.window)
+            self.showImageEditor(url)
         }
         return image
     }
 
     private func makeImageActivityRow(_ url: URL) -> ActivityRow {
-        let row = ActivityRow(title: "已查看图片", detail: nil, error: false, imageURL: archivedImageURL(url))
+        let row = ActivityRow(title: "已查看图片", detail: nil, error: false, imageURL: url)
         row.onViewImage = { [weak self] url in
             guard let self else { return }
-            self.imagePreviewController.present(url, from: self.window)
+            self.showImageEditor(url)
         }
         return row
     }
@@ -4991,18 +5604,25 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
     }
 
     private func trimConversationEntriesIfNeeded() {
-        let hasOlderButton = olderMessagesButton != nil
-        var remaining = messagesStack.arrangedSubviews.count - (hasOlderButton ? 1 : 0)
-        guard remaining > maximumVisibleConversationEntries else { return }
+        let rows = messagesStack.arrangedSubviews
+        let start = olderMessagesButton == nil ? 0 : 1
+        var excess = rows.count - start - maximumVisibleConversationEntries
+        guard excess > 0 else { return }
 
-        while remaining > maximumVisibleConversationEntries {
-            let firstIndex = olderMessagesButton == nil ? 0 : 1
-            guard firstIndex < messagesStack.arrangedSubviews.count else { break }
-            let view = messagesStack.arrangedSubviews[firstIndex]
-            // Keep live questions reachable even when other tools keep adding output.
-            if (view as? UserQuestionCard)?.isPending == true { break }
+        if !isChatNearBottom() { chatScroll.preserveAnchor(in: messagesStack) }
+        for view in rows.dropFirst(start) {
+            guard excess > 0 else { break }
+            // Remember the card's place among deferred entries when loading older messages.
+            let key = ObjectIdentifier(view)
+            if (view as? UserQuestionCard)?.isPending == true {
+                if deferredQuestionPositions[key] == nil {
+                    deferredQuestionPositions[key] = deferredHistoryEntries.count
+                }
+                continue
+            }
+            deferredQuestionPositions.removeValue(forKey: key)
             removeConversationView(view)
-            remaining -= 1
+            excess -= 1
         }
 
         if !deferredHistoryEntries.isEmpty {
@@ -5023,9 +5643,15 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         if let reasoning = view as? ReasoningSummaryView, reasoningBubble === reasoning {
             reasoningBubble = nil
         }
-        if let activity = view as? ActivityRow, activeConversationActivityRow === activity {
-            activity.setMarqueeActive(false)
-            activeConversationActivityRow = nil
+        if let activity = view as? ActivityRow {
+            if activeConversationActivityRow === activity {
+                activity.setMarqueeActive(false)
+                activeConversationActivityRow = nil
+            }
+            if let command = commandActivityRows.first(where: { $0.value.conversation === activity }) {
+                command.value.conversation = nil
+                if command.value.inspector == nil { commandActivityRows.removeValue(forKey: command.key) }
+            }
         }
         messagesStack.removeArrangedSubview(view)
         view.removeFromSuperview()
@@ -5043,13 +5669,61 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         }
     }
     func testLoadOlderTranscript() { loadOlderMessages() }
+
+    func testLongSessionScrollAnchors() {
+        func drainLayout() { RunLoop.main.run(until: Date().addingTimeInterval(0.03)) }
+        func viewportOffset(of row: NSView, in scroll: NSScrollView) -> CGFloat {
+            row.convert(row.bounds, to: scroll.documentView).minY - scroll.contentView.bounds.minY
+        }
+
+        currentAssistantBubble = nil
+        reasoningBubble = nil
+        testAppendTranscriptMessages(130)
+        drainLayout()
+        precondition(isChatNearBottom(threshold: 2),
+                     "document=\(String(describing: chatScroll.documentView?.frame)) clip=\(chatScroll.contentView.bounds)")
+        let readMessage = messagesStack.arrangedSubviews[40]
+        let chatOrigin = readMessage.convert(readMessage.bounds, to: chatScroll.documentView).minY
+        chatScroll.contentView.scroll(to: NSPoint(x: 0, y: chatOrigin + 5))
+        let initialChatOffset = viewportOffset(of: readMessage, in: chatScroll)
+        appendMessage(role: "Agent", text: "新回复")
+        drainLayout()
+        precondition(abs(viewportOffset(of: readMessage, in: chatScroll) - initialChatOffset) < 1)
+        loadOlderMessages()
+        precondition(abs(viewportOffset(of: readMessage, in: chatScroll) - initialChatOffset) < 1)
+
+        for index in 0..<30 {
+            appServerDidUpdateCommand(itemID: "scroll-test-\(index)", command: "命令 \(index)", output: "", completed: false)
+        }
+        drainLayout()
+        precondition(activityScroll.contentView.bounds.minY < 1)
+        let readCommand = activitiesStack.arrangedSubviews[12]
+        let activityOrigin = readCommand.convert(readCommand.bounds, to: activityScroll.documentView).minY
+        activityScroll.contentView.scroll(to: NSPoint(x: 0, y: activityOrigin + 5))
+        let initialActivityOffset = viewportOffset(of: readCommand, in: activityScroll)
+        appendActivity("新事件", detail: "新增的工具输出", error: false)
+        appServerDidUpdateCommand(itemID: "scroll-test-29", command: "命令 29", output: "结束", completed: true)
+        drainLayout()
+        precondition(abs(viewportOffset(of: readCommand, in: activityScroll) - initialActivityOffset) < 1)
+
+        for index in 0..<85 { appendActivity("新事件 \(index)", detail: nil, error: false) }
+        drainLayout()
+        precondition(activitiesStack.arrangedSubviews.count == 80)
+        precondition(commandActivityRows.values.allSatisfy { $0.inspector == nil })
+    }
     #endif
 
     @objc private func loadOlderMessages() {
         guard !deferredHistoryEntries.isEmpty else { return }
+        chatScroll.cancelScheduledScroll()
         chatScroll.layoutSubtreeIfNeeded()
-        let oldHeight = chatScroll.documentView?.fittingSize.height ?? 0
+        guard let document = chatScroll.documentView else { return }
+        let oldHeight = document.frame.height
         let oldOrigin = chatScroll.contentView.bounds.origin
+        let anchor = messagesStack.arrangedSubviews.first {
+            $0 !== olderMessagesButton && $0.convert($0.bounds, to: document).maxY > oldOrigin.y
+        }
+        let anchorTop = anchor.map { $0.convert($0.bounds, to: document).minY }
 
         if let button = olderMessagesButton {
             messagesStack.removeArrangedSubview(button)
@@ -5065,15 +5739,27 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
             insertOlderMessagesButton(at: 0)
             insertionIndex = 1
         }
-        for entry in batch {
+        for (offset, entry) in batch.enumerated() {
+            while insertionIndex < messagesStack.arrangedSubviews.count {
+                let view = messagesStack.arrangedSubviews[insertionIndex]
+                guard let position = deferredQuestionPositions[ObjectIdentifier(view)],
+                      position <= split + offset else { break }
+                insertionIndex += 1
+            }
             insertHistoryEntry(entry, at: insertionIndex)
             insertionIndex += 1
         }
+        deferredQuestionPositions = deferredQuestionPositions.filter { $0.value < split }
         updateOlderMessagesButton()
 
-        chatScroll.documentView?.layoutSubtreeIfNeeded()
-        let newHeight = chatScroll.documentView?.fittingSize.height ?? oldHeight
-        chatScroll.contentView.scroll(to: NSPoint(x: oldOrigin.x, y: oldOrigin.y + max(0, newHeight - oldHeight)))
+        chatScroll.layoutSubtreeIfNeeded()
+        let shift: CGFloat
+        if let anchor, let anchorTop {
+            shift = anchor.convert(anchor.bounds, to: document).minY - anchorTop
+        } else {
+            shift = max(0, document.frame.height - oldHeight)
+        }
+        chatScroll.contentView.scroll(to: NSPoint(x: oldOrigin.x, y: oldOrigin.y + shift))
         chatScroll.reflectScrolledClipView(chatScroll.contentView)
     }
 
@@ -5088,86 +5774,51 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         row.widthAnchor.constraint(equalTo: messagesStack.widthAnchor).isActive = true
         generatedImage.widthAnchor.constraint(lessThanOrEqualTo: row.widthAnchor).isActive = true
         scrollChatToBottom(force: shouldFollow)
-        stabilizeMainWindowFrame()
     }
 
-    private func stabilizeMainWindowFrame() {
-        guard let window,
-              window.isVisible,
-              !window.isMiniaturized else { return }
-
-        let applyFrame = { [weak self, weak window] in
-            guard let self, let window,
-                  let screen = window.screen ?? NSScreen.main,
-                  !window.isMiniaturized else { return }
-            let visibleFrame = screen.visibleFrame
-            self.window?.contentView?.layoutSubtreeIfNeeded()
-            window.minSize = NSSize(width: max(window.minSize.width, visibleFrame.width),
-                                    height: max(window.minSize.height, visibleFrame.height))
-            if window.frame != visibleFrame {
-                window.setFrame(visibleFrame, display: true, animate: false)
-            }
-        }
-
-        applyFrame()
-        for delay in [0.05, 0.15, 0.35] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: applyFrame)
-        }
+    private func appendActivity(_ title: String, detail: String?, error: Bool, imageURL: URL? = nil) {
+        let row = imageURL.map(makeImageActivityRow) ?? ActivityRow(title: title, detail: detail, error: error)
+        appendInspectorRow(row)
+        setActiveInspectorRow(isBusy && !error && commandActivityRows.isEmpty ? row : nil)
     }
 
-    private func appendActivity(_ title: String, detail: String?, error: Bool) {
-        let row = (!error ? viewedImageURL(title: title, detail: detail) : nil).map(makeImageActivityRow)
-            ?? ActivityRow(title: title, detail: detail, error: error)
-        // The inspector is a reverse-chronological feed: new work stays visible
-        // at the top without forcing the scroll view to move after every event.
+    private func appendInspectorRow(_ row: ActivityRow) {
+        if activityScroll.contentView.bounds.minY > 1 { activityScroll.preserveAnchor(in: activitiesStack) }
         activitiesStack.insertArrangedSubview(row, at: 0)
         row.widthAnchor.constraint(equalTo: activitiesStack.widthAnchor).isActive = true
-        activeActivityRow?.setMarqueeActive(false)
-        activeActivityRow = nil
-        if isBusy && !error {
-            activeActivityRow = row
-            DispatchQueue.main.async { [weak self, weak row] in
-                guard let self, let row,
-                      self.isBusy,
-                      self.activeActivityRow === row else { return }
-                row.setMarqueeActive(true)
-            }
-        }
-        while activitiesStack.arrangedSubviews.count > 80 {
-            let oldest = activitiesStack.arrangedSubviews[activitiesStack.arrangedSubviews.count - 1]
-            activitiesStack.removeArrangedSubview(oldest)
+        if activitiesStack.arrangedSubviews.count > 80, let oldest = activitiesStack.arrangedSubviews.last {
             oldest.removeFromSuperview()
-        }
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.activityScroll.documentView?.layoutSubtreeIfNeeded()
-            self.activityScroll.contentView.scroll(to: .zero)
-            self.activityScroll.reflectScrolledClipView(self.activityScroll.contentView)
+            if let command = commandActivityRows.first(where: { $0.value.inspector === oldest }) {
+                command.value.inspector = nil
+                if command.value.conversation == nil { commandActivityRows.removeValue(forKey: command.key) }
+            }
         }
     }
 
-    private func appendConversationActivity(_ title: String, detail: String?, error: Bool) {
-        currentAssistantBubble?.finishAssistantText()
-        let summary = detail?.split(whereSeparator: \.isNewline).first.map(String.init)
-        let imageURL = !error ? viewedImageURL(title: title, detail: detail) : nil
+    private func setActiveInspectorRow(_ row: ActivityRow?) {
+        guard activeActivityRow !== row else { return }
+        activeActivityRow?.setMarqueeActive(false)
+        activeActivityRow = row
+        row?.setMarqueeActive(true)
+    }
+
+    private func appendConversationActivity(_ title: String, detail: String?, error: Bool, imageURL: URL? = nil) {
         let row = imageURL.map(makeImageActivityRow)
-            ?? ActivityRow(title: title, detail: summary, error: error, expandable: false)
+            ?? ActivityRow(title: title, detail: detail.map(activityPreview), error: error)
+        appendConversationActivityRow(row)
+        activeConversationActivityRow?.setMarqueeActive(false)
+        activeConversationActivityRow = isBusy && !error && commandActivityRows.isEmpty ? row : nil
+        activeConversationActivityRow?.setMarqueeActive(true)
+    }
+
+    private func appendConversationActivityRow(_ row: ActivityRow) {
+        let shouldFollow = isChatNearBottom()
+        currentAssistantBubble?.finishAssistantText()
         appendConversationView(row)
         row.widthAnchor.constraint(equalTo: messagesStack.widthAnchor).isActive = true
-        activeConversationActivityRow?.setMarqueeActive(false)
-        activeConversationActivityRow = nil
-        if isBusy && !error {
-            activeConversationActivityRow = row
-            DispatchQueue.main.async { [weak self, weak row] in
-                guard let self, let row,
-                      self.isBusy,
-                      self.activeConversationActivityRow === row else { return }
-                row.setMarqueeActive(true)
-            }
-        }
         // A tool/status event separates the next assistant response into its own bubble.
         currentAssistantBubble = nil
-        scrollChatToBottom()
+        scrollChatToBottom(force: shouldFollow)
     }
 
     private func shouldShowActivityInConversation(_ title: String) -> Bool {
@@ -5191,14 +5842,9 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
 
     private func scrollChatToBottom(force: Bool = false) {
         guard force || isChatNearBottom() else { return }
-        chatScroll.layoutSubtreeIfNeeded()
-        chatScroll.documentView?.layoutSubtreeIfNeeded()
-        let documentHeight = chatScroll.documentView?.fittingSize.height
-            ?? chatScroll.documentView?.frame.height
-            ?? 0
-        let viewportHeight = chatScroll.contentView.bounds.height
-        chatScroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, documentHeight - viewportHeight)))
-        chatScroll.reflectScrolledClipView(chatScroll.contentView)
+        chatScroll.scheduleScroll { document, clip in
+            NSPoint(x: clip.bounds.minX, y: max(0, document.frame.height - clip.bounds.height))
+        }
     }
 
     private func showError(_ title: String, detail: String) {
@@ -5226,6 +5872,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         sendButton.isHidden = false
         stopButton.isHidden = true
         stopActivityMarquee()
+        stopCommandHighlights(clear: true)
         refreshPendingDirections()
         RunningTaskRegistry.shared.setRunning(false, threadID: threadID)
     }
@@ -5262,7 +5909,6 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         statusLabel.stringValue = "● 已连接"
         statusLabel.textColor = .systemGreen
         appendActivity("历史会话已恢复", detail: title ?? "未命名会话", error: false)
-        stabilizeMainWindowFrame()
         if resumeRequested {
             DispatchQueue.main.async { [weak self] in self?.resumePausedTurn() }
         }
@@ -5371,6 +6017,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         if !isPaused { stopButton.isHidden = true }
         stopButton.isEnabled = true
         stopActivityMarquee()
+        stopCommandHighlights(clear: true)
         refreshPendingDirections()
         appendActivity("本轮完成", detail: status, error: status == "failed")
         RunningTaskRegistry.shared.setRunning(false, threadID: threadID)
@@ -5435,10 +6082,69 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         guard isBusy else { return }
         statusLabel.stringValue = "● " + message
         statusLabel.textColor = .systemOrange
-        if message == "正在结束任务" { stopActivityMarquee() }
+        if message == "正在结束任务" {
+            stopActivityMarquee()
+            stopCommandHighlights()
+        }
     }
 
     #if CONNECTION_TESTS
+    func testModelSelectorUI() {
+        let defaults = UserDefaults.standard
+        let previousModel = defaults.object(forKey: "selectedModel")
+        let previousEffort = defaults.object(forKey: "reasoningEffort")
+        defer {
+            defaults.set(previousModel, forKey: "selectedModel")
+            defaults.set(previousEffort, forKey: "reasoningEffort")
+        }
+        func item(_ value: String, in menu: NSMenu) -> NSMenuItem {
+            menu.items.first { ($0.representedObject as? String) == value }!
+        }
+        func checked(in menu: NSMenu) -> [String] {
+            menu.items.compactMap { $0.state == .on ? $0.representedObject as? String : nil }
+        }
+        func choose(_ value: String, in menu: NSMenu) {
+            let option = item(value, in: menu)
+            precondition(NSApp.sendAction(option.action!, to: option.target, from: option))
+        }
+
+        let original = modelSelector.menu!
+        precondition(modelSelector.title == "GPT 6.1 Sol · 中")
+        precondition(original.items.contains { $0.representedObject as? String == "glm-5.3-flash" } == false)
+        precondition(checked(in: original) == ["gpt-6.1-sol", "medium"])
+        precondition(original.items.filter(\.isSectionHeader).map(\.title) == ["选择模型", "推理强度"])
+        choose("gpt-5.6-sol", in: original)
+        precondition(modelSelector.title == "GPT 5.6 Sol · 中")
+        choose("xhigh", in: modelSelector.menu!)
+        precondition(modelSelector.title == "GPT 5.6 Sol · 极高")
+        precondition(checked(in: modelSelector.menu!) == ["gpt-5.6-sol", "xhigh"])
+        precondition(defaults.string(forKey: "selectedModel") == "gpt-5.6-sol")
+        precondition(defaults.string(forKey: "reasoningEffort") == "xhigh")
+
+        selectedModel = "custom-model"
+        updateModelLabels()
+        let custom = modelSelector.menu!
+        precondition(checked(in: custom) == ["custom-model", "xhigh"])
+        choose(defaultModel, in: custom)
+        choose("custom-model", in: modelSelector.menu!)
+        precondition(modelSelector.title == "custom-model · 极高")
+    }
+
+    func testDefaultModelMigration() {
+        let suiteName = "cn.codexglm.tests.model-migration-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        precondition(restoreSelectedModel(from: defaults) == defaultModel)
+        defaults.set("glm-5.3-flash", forKey: "selectedModel")
+        defaults.removeObject(forKey: "didMigrateDefaultModel")
+        precondition(restoreSelectedModel(from: defaults) == defaultModel)
+        precondition(defaults.string(forKey: "selectedModel") == defaultModel)
+        defaults.set("custom-model", forKey: "selectedModel")
+        precondition(restoreSelectedModel(from: defaults) == "custom-model")
+        defaults.removeObject(forKey: "selectedModel")
+        precondition(restoreSelectedModel(from: defaults) == defaultModel)
+    }
+
     func testUserQuestionsUI() {
         UserQuestionCard.testInteractions()
         let params: JSON = ["questions": [["id": "style", "question": "你更喜欢我接下来用哪种方式沟通？", "options": [["label": "简短直接"], ["label": "多解释一点"]]]]]
@@ -5462,6 +6168,15 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
             appendMessage(role: "Agent", text: "执行记录 \(index)")
         }
         precondition(messagesStack.arrangedSubviews.contains(card) && messagesStack.arrangedSubviews.contains(next))
+        precondition(testVisibleTranscriptCount == maximumVisibleConversationEntries)
+        let deferredCount = testDeferredTranscriptCount
+        precondition(deferredCount > 0)
+        loadOlderMessages()
+        let materialized = messagesStack.arrangedSubviews
+        let deferredMessageIndex = materialized.firstIndex {
+            (($0 as? NSStackView)?.arrangedSubviews.last as? MessageBubble)?.label.stringValue == "执行记录 0"
+        }
+        precondition(materialized.firstIndex(of: next)! < deferredMessageIndex!)
         card.testSubmit(text: "第一张")
         precondition(!card.isPending && next.isPending)
         precondition(statusLabel.stringValue == "● 等待你的回答" && pendingQuestionsButton.title == "待回答 (1)")
@@ -5536,11 +6251,49 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
     }
 
     func testImagePreviewUI(fileURL: URL) {
+        let previousWindow = window
+        let host = previousWindow ?? NSWindow(contentRect: NSRect(x: 0,y: 0,width: 1380,height: 860),styleMask: [.titled,.resizable],backing: .buffered,defer: false)
+        if previousWindow == nil { window = host; host.contentView = conversationView }
+        host.setContentSize(NSSize(width: 1380,height: 860))
+        host.makeKeyAndOrderFront(nil)
+        conversationView.layoutSubtreeIfNeeded()
+        defer { if previousWindow == nil { host.orderOut(nil); host.contentView = nil; window = nil } }
+
         appServerDidReceiveActivity("查看图片", detail: fileURL.path, isError: false)
         let liveRow = messagesStack.arrangedSubviews.last as! ActivityRow
         precondition(liveRow.imageURL == archivedImageURL(fileURL.standardizedFileURL))
         precondition((activitiesStack.arrangedSubviews.first as? ActivityRow)?.imageURL == liveRow.imageURL)
+        let archived = liveRow.imageURL!
+        let thumbnails = ImageThumbnails.shared
+        let displaySize = thumbnails.displaySize(for: archived)!
+        precondition(displaySize == NSSize(width: 160, height: 90))
+        var thumbnail: NSImage?
+        thumbnails.load(archived, size: displaySize) { thumbnail = $0 }
+        let deadline = Date().addingTimeInterval(2)
+        while thumbnail == nil && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        precondition(thumbnail?.size == displaySize)
+        thumbnails.load(archived, size: displaySize) { precondition($0 === thumbnail) }
         liveRow.testClickImage()
+        precondition(!imageEditor.isHidden && imageEditor.canvas.image != nil)
+        window?.contentView?.layoutSubtreeIfNeeded()
+        imageEditor.canvas.marks = [ImageMark(tool: 0, points: [CGPoint(x: 0.2,y: 0.25),CGPoint(x: 0.4,y: 0.5)], width: 0.02,color: .red)]
+        let exports = try! imageEditor.canvas.export(to: fileURL.deletingLastPathComponent())
+        let mask = NSBitmapImageRep(data: try! Data(contentsOf: exports.mask!))!
+        precondition(mask.pixelsWide == NSBitmapImageRep(data: try! Data(contentsOf: exports.base))!.pixelsWide)
+        // Bitmap row zero is the top of the oriented source.
+        let inside = mask.colorAt(x: Int(Double(mask.pixelsWide)*0.3),y: Int(Double(mask.pixelsHigh)*0.35))!.usingColorSpace(.deviceRGB)!
+        let outside = mask.colorAt(x: 0,y: 0)!.usingColorSpace(.deviceRGB)!
+        precondition(inside.redComponent > 0.99 && outside.redComponent < 0.01)
+        precondition(closestImageRatio(1600,900) == "16:9" && closestImageRatio(1200,1600) == "3:4")
+        if let bitmap = conversationView.bitmapImageRepForCachingDisplay(in: conversationView.bounds) {
+            conversationView.cacheDisplay(in: conversationView.bounds,to: bitmap)
+            if let destination = ProcessInfo.processInfo.environment["ZHUSHOU_IMAGE_EDITOR_SNAPSHOT"] {
+                try! bitmap.representation(using: .png,properties: [:])!.write(to: URL(fileURLWithPath: destination))
+            }
+        }
+        imagePreviewController.present(archived,from: window)
         precondition(imagePreviewController.hasImage)
         let preview = imagePreviewController.window!
         precondition(preview.isVisible && preview.frame == (window?.screen ?? NSScreen.main)!.frame)
@@ -5562,8 +6315,8 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         let rows = messagesStack.arrangedSubviews.compactMap { $0 as? ActivityRow }
         precondition(rows.count == 2 && rows.allSatisfy { $0.imageURL == archivedImageURL(fileURL.standardizedFileURL) })
         rows[0].testClickImage()
-        precondition(imagePreviewController.hasImage)
-        imagePreviewController.dismiss()
+        precondition(!imageEditor.isHidden && imageEditor.canvas.image != nil)
+        imageEditor.onClose?()
 
         let generatedHistory: JSON = ["cwd": fileURL.deletingLastPathComponent().path,
                                       "turns": [["items": [[
@@ -5602,8 +6355,8 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         let missing = fileURL.deletingLastPathComponent().appendingPathComponent("不存在.png")
         appServerDidReceiveActivity("imageView", detail: missing.path, isError: false)
         (messagesStack.arrangedSubviews.last as! ActivityRow).testClickImage()
-        precondition(preview.isVisible && !imagePreviewController.hasImage)
-        imagePreviewController.dismiss()
+        precondition(!imageEditor.isHidden && imageEditor.canvas.image == nil)
+        imageEditor.onClose?()
         appServerDidReceiveActivity("准备执行命令", detail: fileURL.path, isError: false)
         precondition((messagesStack.arrangedSubviews.last as! ActivityRow).imageURL == nil)
     }
@@ -5620,6 +6373,36 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         precondition(activeActivityRow == nil && activeConversationActivityRow == nil)
         appServerDidUpdateConnection("重新连接 3/5")
         precondition(statusLabel.stringValue == "● 任务失败")
+    }
+
+    func testCommandHighlightsUI() {
+        appServerDidBeginTurn()
+        appServerDidUpdateCommand(itemID: "a", command: "第一条测试命令", output: "", completed: false)
+        guard let first = commandActivityRows["a"],
+              let inspector = first.inspector, let conversation = first.conversation else {
+            preconditionFailure("Missing command rows")
+        }
+        conversationView.layoutSubtreeIfNeeded()
+        precondition(inspector.testCommandStatus == .running && conversation.testCommandStatus == .running)
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            precondition(inspector.testIsAnimating && conversation.testIsAnimating)
+        }
+
+        appServerDidUpdateCommand(itemID: "b", command: "第二条测试命令", output: "", completed: false)
+        let second = commandActivityRows["b"]?.conversation
+        appServerDidReceiveActivity("准备修改文件", detail: nil, isError: false)
+        appServerDidReceiveAgentDelta("收到第一段输出。")
+        appServerDidUpdateCommand(itemID: "a", command: "第一条测试命令", output: "运行中", completed: false)
+        precondition(conversation.testCommandStatus == .running)
+        appServerDidUpdateCommand(itemID: "a", command: "第一条测试命令", output: "完成", completed: true)
+        precondition(inspector.testCommandStatus == .finished && conversation.testCommandStatus == .finished)
+        precondition(!inspector.testIsAnimating && !conversation.testIsAnimating)
+        precondition(second?.testCommandStatus == .running && commandActivityRows["a"] == nil)
+
+        stopTurn()
+        precondition(second?.testCommandStatus == .interrupted && second?.testIsAnimating == false)
+        appServerDidCompleteTurn("interrupted")
+        precondition(commandActivityRows.isEmpty)
     }
 
     func testRetryMessageUI() {
@@ -5692,7 +6475,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
             window.setContentSize(NSSize(width: width, height: 700))
             content.frame = NSRect(origin: .zero, size: window.contentLayoutRect.size)
             content.layoutSubtreeIfNeeded()
-            if let root = content.subviews.first as? NSSplitView {
+            if let root = mainSplitView {
                 root.setPosition(250, ofDividerAt: 0)
                 root.setPosition(max(760, root.bounds.width - 320), ofDividerAt: 1)
                 root.layoutSubtreeIfNeeded()
@@ -5721,11 +6504,11 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
 
                 let inputRect = composerScroll.convert(composerScroll.bounds, to: content)
                 precondition(inputRect.height >= 40)
-                for control in [addButton, permissionPopup, modelPopup, sendButton, stopButton] {
+                for control in [addButton, permissionPopup, modelSelector, sendButton, stopButton] {
                     precondition(!inputRect.intersects(control.convert(control.bounds, to: content)))
                 }
                 let permissionRect = permissionPopup.convert(permissionPopup.bounds, to: content)
-                let modelRect = modelPopup.convert(modelPopup.bounds, to: content)
+                let modelRect = modelSelector.convert(modelSelector.bounds, to: content)
                 precondition(!permissionRect.intersects(modelRect))
                 if !attachmentCardsScroll.isHidden {
                     precondition(!inputRect.intersects(attachmentCardsScroll.convert(attachmentCardsScroll.bounds, to: content)))
@@ -5758,16 +6541,21 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
     }
     #endif
 
+    func appServerDidStartAgentMessage() {
+        currentAssistantBubble?.finishAssistantText()
+        currentAssistantBubble = nil
+    }
+
     func appServerDidReceiveAgentDelta(_ delta: String) {
         markTurnAsResponding()
         stopActivityMarquee()
         let shouldFollow = isChatNearBottom()
         if let currentAssistantBubble {
             currentAssistantBubble.appendAssistantText(delta)
+            scrollChatToBottom(force: shouldFollow)
         } else {
             appendMessage(role: "Agent", text: delta)
         }
-        scrollChatToBottom(force: shouldFollow)
     }
 
     func appServerDidReceiveReasoningSummary(_ delta: String) {
@@ -5798,9 +6586,10 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         }
         let progressTitles: Set<String> = ["准备执行命令", "准备修改文件", "调用工具", "执行命令", "应用文件修改", "文件修改已生成", "Agent 调用图片生成"]
         if progressTitles.contains(title) { markTurnAsResponding() }
-        appendActivity(title, detail: detail, error: isError)
+        let imageURL = isError ? nil : viewedImageURL(title: title, detail: detail)
+        appendActivity(title, detail: detail, error: isError, imageURL: imageURL)
         if shouldShowActivityInConversation(title) {
-            appendConversationActivity(title, detail: detail, error: isError)
+            appendConversationActivity(title, detail: detail, error: isError, imageURL: imageURL)
         } else {
             activeConversationActivityRow?.setMarqueeActive(false)
             activeConversationActivityRow = nil
@@ -5808,45 +6597,28 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
     }
 
     func appServerDidUpdateCommand(itemID: String, command: String, output: String, completed: Bool) {
-        var detail = "$ " + command
-        if !output.isEmpty { detail += "\n\n执行输出：\n" + output }
-        if completed { detail += "\n\n命令已结束" }
-        let row: ActivityRow
-        if let existing = commandActivityRows[itemID] {
-            row = existing
-            row.updateDetail(detail)
-        } else {
-            row = ActivityRow(title: "执行命令", detail: detail, error: false, expandable: true)
-            commandActivityRows[itemID] = row
-            activitiesStack.insertArrangedSubview(row, at: 0)
-            row.widthAnchor.constraint(equalTo: activitiesStack.widthAnchor).isActive = true
-            while activitiesStack.arrangedSubviews.count > 80 {
-                let oldest = activitiesStack.arrangedSubviews.last!
-                activitiesStack.removeArrangedSubview(oldest)
-                oldest.removeFromSuperview()
-                if let staleID = commandActivityRows.first(where: { $0.value === oldest })?.key {
-                    commandActivityRows.removeValue(forKey: staleID)
-                }
+        if let rows = commandActivityRows[itemID] {
+            var detail = "$ " + command
+            if !output.isEmpty { detail += "\n\n执行输出：\n" + output }
+            if completed { detail += "\n\n命令已结束" }
+            rows.inspector?.updateDetail(detail)
+            if completed {
+                rows.setStatus(.finished)
+                commandActivityRows.removeValue(forKey: itemID)
             }
-            appendConversationActivity("执行命令", detail: command, error: false)
+            return
         }
-        activeActivityRow?.setMarqueeActive(false)
-        activeActivityRow = nil
-        if isBusy && !completed {
-            activeActivityRow = row
-            DispatchQueue.main.async { [weak self, weak row] in
-                guard let self, let row, self.isBusy, self.activeActivityRow === row else { return }
-                row.setMarqueeActive(true)
-            }
-        } else {
-            row.setMarqueeActive(false)
-        }
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.activityScroll.documentView?.layoutSubtreeIfNeeded()
-            self.activityScroll.contentView.scroll(to: .zero)
-            self.activityScroll.reflectScrolledClipView(self.activityScroll.contentView)
-        }
+
+        // A bounded inspector may already have retired a long-running command.
+        guard output.isEmpty, !completed else { return }
+        stopActivityMarquee()
+        let inspector = ActivityRow(title: "执行命令", detail: "$ " + command, error: false, expandable: true)
+        let conversation = ActivityRow(title: "执行命令", detail: activityPreview(command), error: false)
+        let rows = CommandRows(inspector: inspector, conversation: conversation)
+        commandActivityRows[itemID] = rows
+        if isBusy && stopButton.isEnabled { rows.setStatus(.running) }
+        appendInspectorRow(inspector)
+        appendConversationActivityRow(conversation)
     }
 
     private func markTurnAsResponding() {
@@ -5881,6 +6653,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
     @objc private func revealPendingQuestion() {
         guard let card = messagesStack.arrangedSubviews.compactMap({ $0 as? UserQuestionCard })
             .first(where: \.isPending) else { return }
+        chatScroll.cancelScheduledScroll()
         chatScroll.layoutSubtreeIfNeeded()
         chatScroll.documentView?.layoutSubtreeIfNeeded()
         card.scrollToVisible(card.bounds)
@@ -5987,15 +6760,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let appItem = NSMenuItem()
         mainMenu.addItem(appItem)
-        let appMenu = NSMenu(title: "筑手")
+        let appMenu = NSMenu(title: "AI筑手")
         appItem.submenu = appMenu
-        appMenu.addItem(withTitle: "关于筑手", action: Selector(("orderFrontStandardAboutPanel:")), keyEquivalent: "")
+        appMenu.addItem(withTitle: "关于AI筑手", action: Selector(("orderFrontStandardAboutPanel:")), keyEquivalent: "")
         appMenu.addItem(NSMenuItem.separator())
-        appMenu.addItem(withTitle: "隐藏筑手", action: Selector(("hide:")), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "隐藏AI筑手", action: Selector(("hide:")), keyEquivalent: "h")
         appMenu.addItem(withTitle: "隐藏其他", action: Selector(("hideOtherApplications:")), keyEquivalent: "h").keyEquivalentModifierMask = [.command, .option]
         appMenu.addItem(withTitle: "全部显示", action: Selector(("unhideAllApplications:")), keyEquivalent: "")
         appMenu.addItem(NSMenuItem.separator())
-        appMenu.addItem(withTitle: "退出筑手", action: Selector(("terminate:")), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "退出AI筑手", action: Selector(("terminate:")), keyEquivalent: "q")
 
         let editItem = NSMenuItem()
         mainMenu.addItem(editItem)
@@ -6179,7 +6952,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let host = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1380, height: 860),
                                 styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                 backing: .buffered, defer: false)
-            host.title = "筑手"
+            host.title = "AI筑手"
             host.minSize = NSSize(width: 1025, height: 650)
             host.collectionBehavior = [.canJoinAllSpaces]
             host.isReleasedWhenClosed = false

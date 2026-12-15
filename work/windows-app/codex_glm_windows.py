@@ -9,6 +9,9 @@ separate Codex CLI installation.
 from __future__ import annotations
 
 import base64
+from functools import lru_cache
+from collections import deque
+from itertools import chain, groupby
 import hashlib
 import shutil
 import ctypes
@@ -38,11 +41,24 @@ except ImportError:
 
 
 DEFAULT_MODEL = "glm-5.3-flash"
-APP_VERSION = "0.6.0"
-APP_BUILD = 56
+APP_VERSION = "0.7.0"
+APP_BUILD = 66
+DEFAULT_MODEL_CONTEXT_WINDOW = 128_000
+DEFAULT_MODEL_AUTO_COMPACT_TOKEN_LIMIT = 112_000
+MAX_MODEL_CONTEXT_WINDOW = 2_000_000
 AGENT_WATCHDOG_MS = 300_000
 UI_POLL_MS = 16
 UI_BATCH_LIMIT = 300
+UI_DRAIN_BUDGET_SECONDS = 0.008
+UI_BACKLOG_DELAY_MS = 4
+STREAM_METHODS = {
+    "item/agentMessage/delta",
+    "item/reasoning/summaryTextDelta",
+    "item/reasoning/textDelta",
+    "item/commandExecution/outputDelta",
+    "command/exec/outputDelta",
+    "process/outputDelta",
+}
 MODEL_OPTIONS = [
     ("glm-5.3-flash", "GLM 5.3 Flash"),
     ("gpt-5.6-sol", "GPT 5.6 Sol"),
@@ -51,6 +67,12 @@ MODEL_OPTIONS = [
 ]
 MODEL_LABELS = {model: label for model, label in MODEL_OPTIONS}
 MODEL_BY_LABEL = {label: model for model, label in MODEL_OPTIONS}
+MODEL_DESCRIPTIONS = {
+    "glm-5.3-flash": "响应迅速，适合日常任务",
+    "gpt-5.6-sol": "适合复杂推理与编码",
+    "gpt-6-astra": "适合深入分析与复杂工作",
+    "gpt-6.1-sol": "综合能力强，适合高难度任务",
+}
 REASONING_OPTIONS = [("low", "低"), ("medium", "中"), ("high", "高"), ("xhigh", "极高")]
 REASONING_LABELS = {value: label for value, label in REASONING_OPTIONS}
 REASONING_BY_LABEL = {label: value for value, label in REASONING_OPTIONS}
@@ -59,6 +81,19 @@ COMPOSER_HINT = "Enter 发送 · Shift + Enter 换行"
 DEFAULT_API_ORIGIN = "https://toapis.cn"
 GENERAL_WORKSPACE = "GeneralWorkspace"
 EXECUTION_MODES = {"ask": "按需确认", "full": "完全访问"}
+IS_LINUX = sys.platform.startswith("linux")
+PANEL_BG = "#141c31" if sys.platform == "win32" else "#171717"
+CHAT_BG = "#101527" if sys.platform == "win32" else "#111111"
+COMPOSER_BG = "#151f30" if sys.platform == "win32" else "#202124"
+DETAIL_BG = "#122238" if sys.platform == "win32" else "#202020"
+MENU_BG = "#182338" if sys.platform == "win32" else "#222427"
+GROUP_BG = "#1a2540" if sys.platform == "win32" else "#232323"
+ROW_BG = "#192339" if sys.platform == "win32" else "#242424"
+FIELD_BG = "#26334a" if sys.platform == "win32" else "#292b2f"
+BUTTON_BG = "#26354b" if sys.platform == "win32" else "#2b2d30"
+EDITOR_BG = "#162138" if sys.platform == "win32" else "#f7f7f7"
+PLATFORM_NAME = "Linux" if IS_LINUX else "Windows"
+UI_FONT = "Noto Sans CJK SC" if IS_LINUX else "Segoe UI"
 
 
 USER_QUESTION_INSTRUCTIONS = "当缺少会显著影响结果的信息、偏好或范围且无法从上下文推断时，优先调用 ask_user 工具向用户提问；没有该工具而提供了 request_user_input 时使用后者。每次 1 到 3 个简短问题，尽量给出 2 到 3 个选项，允许自由输入。常规实现细节自行决定，不要反复询问已回答的问题。收到回答后继续原任务；跳过表示未提供答案，不代表批准或同意。"
@@ -260,7 +295,7 @@ def single_line(value: str) -> str:
 
 
 def archived_image_path(path: Path) -> Path:
-    directory = Path(os.environ.get("APPDATA", Path.home() / "AppData/Roaming")) / "CodexGLM/ImageHistory"
+    directory = app_data_dir() / "ImageHistory"
     if path.absolute().parent == directory.absolute():
         return path
     key = hashlib.sha256(str(path.absolute()).encode("utf-8")).hexdigest()
@@ -291,6 +326,77 @@ def local_image_path(value: str, workspace: Path) -> Path | None:
     return archived_image_path(path if path.is_absolute() else workspace / path)
 
 
+@lru_cache(maxsize=1)
+def desktop_texture():
+    from PIL import Image
+
+    with Image.open(Path(__file__).with_name("conversation-background.jpg")) as image:
+        return image.copy()
+
+
+def theme_region(widget, host):
+    from PIL import Image
+
+    texture = desktop_texture()
+    width, height = widget.winfo_width(), widget.winfo_height()
+    x = widget.winfo_rootx() - host.winfo_rootx()
+    y = widget.winfo_rooty() - host.winfo_rooty()
+    sx = texture.width / max(1, host.winfo_width())
+    sy = texture.height / max(1, host.winfo_height())
+    return texture.transform((width, height), Image.Transform.EXTENT,
+                             (x * sx, y * sy, (x + width) * sx, (y + height) * sy),
+                             Image.Resampling.BILINEAR)
+
+
+def theme_background(host, *surfaces):
+    if sys.platform != "win32":
+        return
+    from PIL import ImageTk
+
+    layers = []
+    for widget in surfaces:
+        if isinstance(widget, tk.Canvas):
+            item = widget.create_image(0, 0, anchor="nw", tags="desktop_texture")
+            widget.tag_lower(item)
+            layers.append((widget, item))
+        else:
+            layer = tk.Label(widget, bd=0, highlightthickness=0, bg=CHAT_BG)
+            layer.place(x=0, y=0, relwidth=1, relheight=1, bordermode="outside")
+            layer.lower()
+            layers.append((layer, None))
+
+    pending = None
+    geometry = {}
+
+    def paint():
+        nonlocal pending
+        pending = None
+        for layer, item in layers:
+            if not layer.winfo_exists() or not layer.winfo_ismapped():
+                continue
+            bounds = (layer.winfo_rootx() - host.winfo_rootx(), layer.winfo_rooty() - host.winfo_rooty(),
+                      layer.winfo_width(), layer.winfo_height(), host.winfo_width(), host.winfo_height())
+            if geometry.get(layer) == bounds:
+                continue
+            geometry[layer] = bounds
+            layer.theme_photo = ImageTk.PhotoImage(theme_region(layer, host), master=layer)
+            if item is None:
+                layer.configure(image=layer.theme_photo)
+            else:
+                layer.itemconfigure(item, image=layer.theme_photo)
+
+    def schedule(_event):
+        nonlocal pending
+        if pending is None:
+            pending = host.after(32, paint)
+
+    for widget in (host, *surfaces):
+        widget.bind("<Configure>", schedule, add="+")
+        widget.bind("<Map>", schedule, add="+")
+    host.bind("<Destroy>", lambda event: host.after_cancel(pending)
+              if event.widget == host and pending is not None else None, add="+")
+
+
 class ImagePreview:
     """One local image, fitted inside a full-screen window without API calls."""
     def __init__(self, parent: tk.Tk, path: Path) -> None:
@@ -298,15 +404,15 @@ class ImagePreview:
 
         self.window = tk.Toplevel(parent)
         self.window.title("查看图片 — " + path.name)
-        self.window.configure(bg="#111111")
+        self.window.configure(bg=CHAT_BG)
         self.window.attributes("-fullscreen", True)
         self.window.bind("<Escape>", lambda _event: self.close())
         self.window.protocol("WM_DELETE_WINDOW", self.close)
-        toolbar = tk.Frame(self.window, bg="#111111", padx=20, pady=15)
+        toolbar = tk.Frame(self.window, bg=CHAT_BG, padx=20, pady=15)
         toolbar.pack(fill="x")
         ttk.Button(toolbar, text="关闭（Esc）", command=self.close).pack(side="right")
-        tk.Label(toolbar, text=path.name, bg="#111111", fg="#eeeeee", anchor="w").pack(side="left", fill="x", expand=True)
-        self.label = tk.Label(self.window, bg="#111111", fg="#bbbbbb", text="正在读取图片…")
+        tk.Label(toolbar, text=path.name, bg=CHAT_BG, fg="#eeeeee", anchor="w").pack(side="left", fill="x", expand=True)
+        self.label = tk.Label(self.window, bg=CHAT_BG, fg="#bbbbbb", text="正在读取图片…")
         self.label.pack(fill="both", expand=True, padx=20, pady=(0, 20))
         self.image = None
         self.photo = None
@@ -336,6 +442,11 @@ class ImagePreview:
             return
         fitted = self.image.copy()
         fitted.thumbnail((width, height), Image.Resampling.LANCZOS)
+        if sys.platform == "win32":
+            background = theme_region(self.label, self.window)
+            foreground = fitted.convert("RGBA")
+            background.paste(foreground, ((width - fitted.width) // 2, (height - fitted.height) // 2), foreground)
+            fitted = background
         self.photo = ImageTk.PhotoImage(fitted, master=self.window)
         self.label.configure(image=self.photo, text="")
 
@@ -347,6 +458,174 @@ class ImagePreview:
         if self.image:
             self.image.close()
         self.image = self.photo = None
+
+
+class ImageEditor:
+    """Right sidebar canvas; all marks use oriented source-image coordinates."""
+    def __init__(self, owner, path):
+        from PIL import Image, ImageOps
+        from tkinter import colorchooser
+        self.owner, self.path = owner, path
+        editor_text = "#dae5f5" if sys.platform == "win32" else "#444444"
+        self.frame = tk.Frame(owner.panes, bg=EDITOR_BG)
+        self.frame.grid_columnconfigure(0, weight=1)
+        self.frame.grid_rowconfigure(3, weight=1)
+        self.marks, self.active, self.photo, self.image = [], None, None, None
+        self.brush_color = "#ed4337"
+        top = tk.Frame(self.frame, bg=EDITOR_BG); top.grid(row=0, column=0, sticky="ew", padx=12, pady=12)
+        tk.Button(top, text="×", font=(UI_FONT, 15), relief="flat", bg=EDITOR_BG, fg=editor_text,
+                  command=self.close).pack(side="left")
+        tk.Button(top, text="⛶", font=("Segoe UI Symbol", 14), relief="flat", bg=EDITOR_BG, fg=editor_text,
+                  command=lambda: owner.preview_image(path)).pack(side="left")
+        self.tool = tk.StringVar(value="涂抹")
+        def choose():
+            value = colorchooser.askcolor(self.brush_color, parent=owner.window)[1]
+            if value:
+                self.brush_color = value
+                color.configure(bg=value)
+        controls = tk.Frame(top, bg=EDITOR_BG)
+        controls.pack(side="right")
+        color = tk.Button(controls, bg=self.brush_color, width=2, command=choose)
+        def tool_changed():
+            if self.tool.get() == "画笔":
+                color.grid(row=0,column=3,padx=3)
+            else:
+                color.grid_remove()
+        for index, title in enumerate(("框选", "涂抹", "画笔")):
+            tk.Radiobutton(controls, text=title, value=title, variable=self.tool,
+                           indicatoron=False, relief="flat", padx=5, bg=EDITOR_BG, fg=editor_text,
+                           selectcolor=("#29416a" if sys.platform == "win32" else "#dae7fa"), command=tool_changed).grid(row=0,column=index)
+        ttk.Button(controls, text="撤销", width=4, command=self.undo).grid(row=0,column=4,padx=3)
+        ttk.Button(controls, text="清空", width=4, command=self.clear).grid(row=0,column=5)
+        self.canvas = tk.Canvas(self.frame, bg=EDITOR_BG, highlightthickness=0, cursor="crosshair")
+        self.canvas.grid(row=3, column=0, sticky="nsew", padx=12, pady=8)
+        self.canvas.bind("<Configure>", lambda _: self.render())
+        theme_background(self.frame, self.frame, self.canvas)
+        self.canvas.bind("<Button-1>", self.begin)
+        self.canvas.bind("<B1-Motion>", self.drag)
+        self.canvas.bind("<ButtonRelease-1>", self.end)
+        options = tk.Frame(self.frame, bg=EDITOR_BG); options.grid(row=4, column=0, sticky="ew", padx=12)
+        tk.Label(options, text="清晰度", bg=EDITOR_BG, fg=editor_text).pack(side="left")
+        self.quality = tk.StringVar(value="1K")
+        ttk.Combobox(options, values=("1K", "2K", "4K", "8K"), textvariable=self.quality, state="readonly", width=5).pack(side="left", padx=6)
+        tk.Label(options, text="比例随原图", bg=EDITOR_BG, fg=editor_text).pack(side="left")
+        tk.Label(self.frame, text="描述你希望如何修改这张图", bg=EDITOR_BG, fg=editor_text, anchor="w").grid(row=5, column=0, sticky="ew", padx=12, pady=(10, 3))
+        composer = tk.Frame(self.frame, bg=EDITOR_BG)
+        composer.grid(row=6, column=0, sticky="ew", padx=12, pady=(0,10))
+        composer.grid_columnconfigure(0, weight=1)
+        self.prompt = tk.Text(composer, height=1, wrap="word", font=(UI_FONT, 11), relief="solid", bd=1)
+        if sys.platform == "win32":
+            self.prompt.configure(bg=COMPOSER_BG, fg=editor_text, insertbackground=editor_text)
+        self.prompt.grid(row=0, column=0, sticky="ew", padx=(0,8))
+        ttk.Button(composer, text="生成修改", command=self.submit).grid(row=0, column=1)
+        self.status = tk.Label(self.frame, text="", bg=EDITOR_BG, fg=editor_text, wraplength=360, justify="left")
+        try:
+            with Image.open(path) as source:
+                self.image = ImageOps.exif_transpose(source).convert("RGBA")
+        except (OSError, ValueError, Image.DecompressionBombError):
+            self.show_status("图片已移动、删除或无法读取。")
+        owner.panes.forget(owner.inspector_panel)
+        owner.panes.add(self.frame, minsize=380, stretch="always")
+        self.frame.after_idle(lambda: owner.panes.sash_place(len(owner.panes.panes())-2, max(490, owner.panes.winfo_width()//2), 0))
+        self.frame.after_idle(self.render)
+
+    def show_status(self, message):
+        self.status.configure(text=message)
+        self.status.grid(row=8, column=0, sticky="ew", padx=12, pady=5)
+
+    def point(self, event):
+        x, y, w, h = self.rect
+        return (max(0, min(1, (event.x-x)/w)), max(0, min(1, (event.y-y)/h)))
+
+    def begin(self, event):
+        if self.image is None: return
+        x, y, w, h = self.rect
+        if not (x <= event.x <= x+w and y <= event.y <= y+h): return
+        self.active = {"tool": self.tool.get(), "points": [self.point(event)], "width": (3 if self.tool.get() == "画笔" else 24) / w, "color": self.brush_color}
+        self.marks.append(self.active); self.render()
+
+    def drag(self, event):
+        if self.active is None: return
+        self.active["points"].append(self.point(event)); self.render()
+
+    def end(self, event):
+        self.drag(event); self.active = None
+
+    def undo(self):
+        if self.marks: self.marks.pop()
+        self.render()
+
+    def clear(self):
+        self.marks.clear(); self.render()
+
+    def paint(self, image, mask=False, only_brush=False):
+        from PIL import ImageDraw
+        draw = ImageDraw.Draw(image)
+        for mark in self.marks:
+            if only_brush and mark["tool"] != "画笔": continue
+            points = [(round(x*image.width), round(y*image.height)) for x, y in mark["points"]]
+            color = 255 if mask else mark["color"] if mark["tool"] == "画笔" else (62, 128, 255, 90)
+            width = max(1, round(mark["width"]*image.width))
+            if mark["tool"] == "框选":
+                a, b = points[0], points[-1]
+                draw.rectangle((min(a[0],b[0]),min(a[1],b[1]),max(a[0],b[0])+1,max(a[1],b[1])+1), fill=color)
+            else:
+                if len(points)>1: draw.line(points, fill=color, width=width, joint="curve")
+                for x, y in points:
+                    r = width/2; draw.ellipse((x-r,y-r,x+r,y+r), fill=color)
+        return image
+
+    def render(self):
+        from PIL import Image, ImageTk
+        if self.image is None or not self.frame.winfo_exists(): return
+        w, h = max(1,self.canvas.winfo_width()-20), max(1,self.canvas.winfo_height()-20)
+        fitted = self.image.copy(); fitted.thumbnail((w,h),Image.Resampling.LANCZOS)
+        overlay = Image.new("RGBA",fitted.size); self.paint(overlay)
+        fitted = Image.alpha_composite(fitted,overlay)
+        self.photo = ImageTk.PhotoImage(fitted,master=self.frame)
+        x, y = (self.canvas.winfo_width()-fitted.width)/2,(self.canvas.winfo_height()-fitted.height)/2
+        self.rect = (x,y,fitted.width,fitted.height)
+        self.canvas.delete("artwork"); self.canvas.create_image(x,y,anchor="nw",image=self.photo,tags="artwork")
+
+    def export(self):
+        from PIL import Image
+        if self.image is None: raise RuntimeError("无法读取原图")
+        ratio = self.image.width/self.image.height
+        if not 1/8 <= ratio <= 8: raise RuntimeError("原图比例需在1:8到8:1之间")
+        area = self.image.width*self.image.height
+        scale = math.sqrt(min(2048**2,max(512**2,area))/area)
+        size = (max(1,round(self.image.width*scale)),max(1,round(self.image.height*scale)))
+        base = self.image.resize(size,Image.Resampling.LANCZOS)
+        directory = app_data_dir()/"ImageEdits"; directory.mkdir(parents=True,exist_ok=True)
+        def save(image, kind):
+            path = directory/f"{uuid.uuid4().hex}-{kind}.png"; image.save(path); return str(path)
+        args = {"prompt": self.prompt.get("1.0","end").strip(), "image_paths": [save(base,"base")], "quality": self.quality.get(), "size": "auto"}
+        if self.marks:
+            mask = self.paint(Image.new("L",size,0),mask=True)
+            args["mask_path"] = save(mask,"mask")
+            args["prompt"] += "。只修改遮罩区域，保留其余内容。"
+        if any(mark["tool"] == "画笔" for mark in self.marks):
+            self.paint(base,only_brush=True)
+            args["image_paths"].append(save(base,"guide"))
+            args["prompt"] += " 第二张为画笔提示，请按其颜色和形状修改第一张原图。"
+        return args
+
+    def submit(self):
+        if not self.prompt.get("1.0","end").strip(): self.show_status("请先填写修改描述。"); return
+        try:
+            args = self.export()
+            if self.owner.submit_image_edit(args): self.show_status("修改要求已发送，结果将在对话中显示。")
+            else: self.show_status("请等待会话连接就绪后重试。")
+        except (OSError, ValueError, RuntimeError) as exc: self.show_status(str(exc))
+
+    def close(self):
+        owner = self.owner
+        owner.panes.forget(self.frame)
+        owner.panes.add(owner.inspector_panel,minsize=220,stretch="never")
+        self.frame.destroy()
+        if self.image: self.image.close()
+        self.image = self.photo = None
+        owner.image_editor = None
 
 
 class MacScrollbar(tk.Canvas):
@@ -446,9 +725,51 @@ def normalize_api_origin(raw_value: str) -> str | None:
 
 
 def app_data_dir() -> Path:
-    root = Path(os.environ.get("APPDATA", Path.home() / "AppData/Roaming")) / "CodexGLM"
-    root.mkdir(parents=True, exist_ok=True)
+    if IS_LINUX:
+        root = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "zhushou"
+    else:
+        root = Path(os.environ.get("APPDATA", Path.home() / "AppData/Roaming")) / "CodexGLM"
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if IS_LINUX:
+        root.chmod(0o700)
     return root
+
+
+def load_context_window_settings(directory: Path, model: str) -> tuple[int, int]:
+    """Read per-user context settings and ensure they fit the selected model."""
+    path = directory / "context-settings.json"
+    defaults = {
+        "model_context_window": DEFAULT_MODEL_CONTEXT_WINDOW,
+        "model_auto_compact_token_limit": DEFAULT_MODEL_AUTO_COMPACT_TOKEN_LIMIT,
+        "model_context_limits": {},
+    }
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(defaults, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        temporary.replace(path)
+    try:
+        settings = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"无法读取 {path}：{exc}") from exc
+    if not isinstance(settings, dict):
+        raise ValueError(f"{path} 必须是 JSON 对象。")
+    window = settings.get("model_context_window")
+    compact = settings.get("model_auto_compact_token_limit")
+    if isinstance(window, bool) or not isinstance(window, int) or not 1_024 <= window <= MAX_MODEL_CONTEXT_WINDOW:
+        raise ValueError("model_context_window 必须是 1024 到 2000000 之间的整数。")
+    if isinstance(compact, bool) or not isinstance(compact, int) or not 0 < compact < window:
+        raise ValueError("model_auto_compact_token_limit 必须是大于 0 且小于 model_context_window 的整数。")
+    limits = settings.get("model_context_limits", {})
+    if not isinstance(limits, dict):
+        raise ValueError("model_context_limits 必须是模型 ID 到上下文上限的对象。")
+    model_limit = limits.get(model)
+    if model_limit is not None:
+        if isinstance(model_limit, bool) or not isinstance(model_limit, int) or not 1_024 <= model_limit <= MAX_MODEL_CONTEXT_WINDOW:
+            raise ValueError(f"模型 {model} 的 model_context_limits 上限无效。")
+        if window > model_limit or compact >= model_limit:
+            raise ValueError(f"模型 {model} 的上下文上限是 {model_limit}，请调低窗口和压缩阈值。")
+    return window, compact
 
 
 class SecretStore:
@@ -458,7 +779,7 @@ class SecretStore:
         _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
 
     def __init__(self) -> None:
-        self.path = app_data_dir() / "api_key.dpapi"
+        self.path = app_data_dir() / ("api_key" if IS_LINUX else "api_key.dpapi")
 
     def read(self) -> str | None:
         try:
@@ -479,7 +800,10 @@ class SecretStore:
         try:
             raw = value.encode("utf-8")
             if sys.platform != "win32":
-                self.path.write_bytes(raw)
+                descriptor = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(descriptor, "wb") as target:
+                    os.fchmod(target.fileno(), 0o600)
+                    target.write(raw)
                 return True
             source = ctypes.create_string_buffer(raw)
             data = self.Blob(len(raw), ctypes.cast(source, ctypes.POINTER(ctypes.c_char)))
@@ -494,80 +818,191 @@ class SecretStore:
             return False
 
 
+IMAGE_RATIOS = ("1:1", "1:4", "4:1", "1:8", "8:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9")
+IMAGE_SKILL_INSTRUCTIONS = "内置 Gemini Nano Banana 3 Official 生图 skill：生成或修改图片时调用 generate_image。图生图必须通过 image_paths 传入原图和参考图绝对路径（原图第一位，最多14张）；局部改图通过 mask_path 传入同尺寸黑白PNG遮罩（白色修改、黑色保留），含遮罩最多13张参考图。默认 quality=1K、size=auto，按原图匹配最接近比例。若旧会话工具schema没有image_paths等参数，把完整参数JSON编码成prompt字符串，客户端会解析。不要用代码或SVG替代用户要求的AI生图。"
+IMAGE_TOOL = {"type": "function", "name": "generate_image", "description": IMAGE_SKILL_INSTRUCTIONS,
+    "inputSchema": {"type": "object", "properties": {
+        "prompt": {"type": "string"},
+        "image_paths": {"type": "array", "items": {"type": "string"}},
+        "image_urls": {"type": "array", "items": {"type": "string"}},
+        "mask_path": {"type": "string"}, "mask_url": {"type": "string"},
+        "size": {"type": "string", "enum": ["auto", *IMAGE_RATIOS]},
+        "quality": {"type": "string", "enum": ["1K", "2K", "4K", "8K"]},
+        "background": {"type": "string", "enum": ["auto", "transparent", "opaque"]}
+    }, "required": ["prompt"], "additionalProperties": False}}
+
+
+def closest_image_ratio(width, height):
+    return min(IMAGE_RATIOS, key=lambda value: abs(math.log((width / height) / (int(value.split(":")[0]) / int(value.split(":")[1])))))
+
+
+def image_secret_store():
+    store = SecretStore()
+    store.path = store.path.with_name("image_api_key" if IS_LINUX else "image_api_key.dpapi")
+    return store
+
+
 class ImageGenerator:
     def __init__(self, token: str, api_origin: str, output_root: Path, emit) -> None:
-        self.token = token
-        self.endpoint = f"{api_origin}/v1/images/generations"
+        config = app_data_dir() / "image-api-key.txt"
+        try:
+            configured = config.read_text(encoding="utf-8-sig").strip()
+        except FileNotFoundError:
+            configured = ""
+        self.token = configured or image_secret_store().read() or token
+        self.origin = DEFAULT_API_ORIGIN
+        self.endpoint = self.origin + "/v1/images/generations"
         self.output_root = output_root
         self.emit = emit
 
-    def generate(self, args: dict[str, object]) -> Path:
+    def prepare(self, args):
+        from PIL import Image, ImageOps
         prompt = str(args.get("prompt", "")).strip()
         if not prompt:
-            raise RuntimeError("缺少图片提示词 prompt")
-        model = str(args.get("model", "gpt-image-2.5-flare"))
-        allowed_models = {"gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.5-flare-official", "gpt-image-2.5-sunburst-official"}
-        if model not in allowed_models:
-            model = "gpt-image-2.5-flare"
-        body = {
-            "model": model,
-            "prompt": prompt,
-            "quality": "high",
-            "size": str(args.get("size", "1:1")),
-            "resolution": str(args.get("resolution", "1K")),
-            "n": 1,
-        }
-        self.emit("正在提交图片任务", f"{model} · {body['size']} · {body['resolution']}")
+            raise RuntimeError("请填写图片描述")
+        paths, references = args.get("image_paths", []), list(args.get("image_urls", []))
+        if not isinstance(paths, list) or any(not isinstance(p, str) for p in paths):
+            raise RuntimeError("image_paths 必须是本地图片路径数组")
+        has_mask = bool(args.get("mask_path") or args.get("mask_url"))
+        if len(paths) + len(references) > (13 if has_mask else 14):
+            raise RuntimeError("参考图最多14张，含遮罩时最多13张")
+        if has_mask and not paths and not references:
+            raise RuntimeError("局部修改需要原图")
+        quality = str(args.get("quality", args.get("resolution", "1K"))).upper()
+        if quality not in {"1K", "2K", "4K", "8K"}:
+            raise RuntimeError("清晰度需为1K、2K、4K或8K")
+        size = str(args.get("size", "auto"))
+        if size not in {"auto", *IMAGE_RATIOS}:
+            raise RuntimeError("不支持此图片比例")
+        mask = None
+        if args.get("mask_path"):
+            with Image.open(str(args["mask_path"])) as raw:
+                if raw.format != "PNG":
+                    raise RuntimeError("遮罩必须为PNG")
+                mask = raw.convert("L").point(lambda value: 255 if value > 127 else 0)
+            if not mask.getbbox():
+                raise RuntimeError("遮罩为空，请先标注修改区域")
+        for index, path in enumerate(paths):
+            with Image.open(path) as raw:
+                original = ImageOps.exif_transpose(raw).convert("RGBA")
+            if index == 0:
+                if size == "auto":
+                    size = closest_image_ratio(*original.size)
+                if mask is not None:
+                    if mask.size != original.size:
+                        raise RuntimeError("遮罩尺寸必须与方向校正后的原图一致")
+                    ratio = original.width / original.height
+                    if not 1/8 <= ratio <= 8:
+                        raise RuntimeError("局部修改原图比例需在1:8到8:1之间")
+                    area = original.width * original.height
+                    scale = math.sqrt(min(2048**2, max(512**2, area)) / area)
+                    target = (max(1, round(original.width * scale)), max(1, round(original.height * scale)))
+                    original = original.resize(target, Image.Resampling.LANCZOS)
+                    mask = mask.resize(target, Image.Resampling.NEAREST)
+            self.emit("正在上传参考图", Path(path).name)
+            references.append(self._upload_image(original))
+        body = {"model": "gemini-nano-banana-3-official", "prompt": prompt, "quality": quality, "size": size, "n": 1}
+        if references:
+            body["image_urls"] = references
+        if mask is not None:
+            body["mask_url"] = self._upload_image(mask)
+        elif args.get("mask_url"):
+            body["mask_url"] = args["mask_url"]
+        if args.get("background") in {"auto", "transparent", "opaque"}:
+            body["background"] = args["background"]
+        return body
+
+    def _upload_image(self, image):
+        import io
+        buffer = io.BytesIO(); image.save(buffer, format="PNG")
+        data = buffer.getvalue()
+        if len(data) > 20 * 1024 * 1024:
+            raise RuntimeError("单张图片不能超过20MB")
+        boundary = uuid.uuid4().hex
+        body = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="image.png"\r\nContent-Type: image/png\r\n\r\n'.encode()
+                + data + f'\r\n--{boundary}--\r\n'.encode())
+        req = urllib.request.Request(self.origin + "/v1/uploads/images", data=body,
+            headers={"Authorization": f"Bearer {self.token}", "Content-Type": f"multipart/form-data; boundary={boundary}"})
+        result = self._open(req)
+        url = result.get("url") or (result.get("data") or {}).get("url")
+        if not isinstance(url, str) or urlsplit(url).scheme not in {"http", "https"}:
+            raise RuntimeError("上传接口未返回图片URL")
+        return url
+
+    def generate(self, args: dict[str, object]) -> list[Path]:
+        if not self.token:
+            raise RuntimeError("请在 image-api-key.txt 中填写生图 Key")
+        if isinstance(args.get("prompt"), str):
+            try:
+                envelope = json.loads(args["prompt"])
+                if isinstance(envelope, dict) and isinstance(envelope.get("prompt"), str) and isinstance(envelope.get("image_paths"), list):
+                    args = {**args, **envelope}
+            except (ValueError, TypeError):
+                pass
+        body = self.prepare(args)
+        self.emit("正在提交图片任务", f"Gemini Nano Banana 3 · {body['size']} · {body['quality']}")
         response = self._request("POST", self.endpoint, body)
         task_id = text_value(response.get("id"))
         if not task_id:
-            raise RuntimeError("图片接口没有返回任务 ID")
-        deadline = time.time() + 120
-        while time.time() < deadline:
-            time.sleep(5)
-            status = self._request("GET", f"{self.endpoint}/{task_id}")
-            state = text_value(status.get("status")) or "unknown"
+            raise RuntimeError("图片接口没有返回任务ID")
+        deadline = time.monotonic() + 600
+        while time.monotonic() < deadline:
+            state = response.get("status", "queued")
             if state == "completed":
-                result = status.get("result") or {}
-                data = result.get("data") if isinstance(result, dict) else None
-                remote = text_value(data[0].get("url")) if isinstance(data, list) and data and isinstance(data[0], dict) else None
-                if not remote:
-                    raise RuntimeError("图片任务完成但没有图片 URL")
-                self.emit("图片生成完成", "正在保存到当前工作区")
-                return self._download(remote)
-            if state == "failed":
-                error = status.get("error") or {}
-                raise RuntimeError(text_value(error.get("message")) or "图片生成失败")
-            self.emit("图片正在生成", f"进度：{text_value(status.get('progress')) or '等待中'}%")
-        raise RuntimeError("图片生成等待超时，请稍后重试")
+                data = (response.get("result") or {}).get("data") or []
+                paths = [self._download(entry["url"]) for entry in data if isinstance(entry, dict) and entry.get("url")]
+                if not paths:
+                    raise RuntimeError("图片任务完成但没有图片URL")
+                return paths
+            if state in {"failed", "cancelled"}:
+                raise RuntimeError((response.get("error") or {}).get("message") or "生图任务失败")
+            self.emit("图片正在生成", f"进度：{response.get('progress', 0)}%")
+            time.sleep(5 + (uuid.uuid4().int % 2000) / 1000)
+            response = self._request("GET", f"{self.endpoint}/{task_id}")
+        raise RuntimeError(f"等待超过10分钟，任务ID：{task_id}。请稍后查询，避免重复提交。")
 
-    def _request(self, method: str, url: str, body: dict[str, object] | None = None) -> dict[str, object]:
-        request = urllib.request.Request(
-            url,
-            data=json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None,
-            method=method,
-            headers={"Authorization": f"Bearer {self.token}", **({"Content-Type": "application/json"} if body is not None else {})},
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=35) as response:
-                value = json.loads(response.read().decode("utf-8"))
+    def _request(self, method, url, body=None):
+        req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode() if body is not None else None,
+            method=method, headers={"Authorization": f"Bearer {self.token}", **({"Content-Type": "application/json"} if body is not None else {})})
+        return self._open(req)
+
+    def _open(self, request):
+        for attempt in range(5):
+            try:
+                with urllib.request.urlopen(request, timeout=90) as response:
+                    value = json.load(response)
                 if not isinstance(value, dict):
-                    raise RuntimeError("图片接口返回格式错误")
+                    raise RuntimeError("图片接口响应无效")
                 return value
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[-1000:]
-            raise RuntimeError(f"图片接口 HTTP {exc.code}: {detail}") from exc
-        except urllib.error.URLError as exc:
-            raise RuntimeError(f"无法连接图片接口：{exc.reason}") from exc
+            except urllib.error.HTTPError as exc:
+                if exc.code == 429 and attempt < 4:
+                    try: delay = float(exc.headers.get("Retry-After", "10"))
+                    except ValueError: delay = 10
+                    time.sleep(min(60, max(5, delay))); continue
+                try:
+                    payload = json.loads(exc.read())
+                    message = payload.get("error") or payload.get("message")
+                    if isinstance(message, dict): message = message.get("message")
+                except (ValueError, AttributeError): message = None
+                raise RuntimeError(f"图片接口HTTP {exc.code}：{message or '请求失败'}") from exc
+            except urllib.error.URLError as exc:
+                raise RuntimeError(f"无法连接图片接口：{exc.reason}") from exc
+        raise RuntimeError("图片接口繁忙")
 
     def _download(self, remote: str) -> Path:
+        import io
+        from PIL import Image
+        if urlsplit(remote).scheme not in {"http", "https"}:
+            raise RuntimeError("结果图片URL无效")
+        with urllib.request.urlopen(remote, timeout=90) as response:
+            data = response.read()
+        with Image.open(io.BytesIO(data)) as image:
+            image.verify()
+            suffix = ".jpg" if image.format == "JPEG" else ".webp" if image.format == "WEBP" else ".png"
         directory = self.output_root / ".codex-glm" / "generated-images"
         directory.mkdir(parents=True, exist_ok=True)
-        suffix = Path(remote.split("?", 1)[0]).suffix.lower()
-        if suffix not in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
-            suffix = ".png"
-        destination = directory / f"image-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}{suffix}"
-        urllib.request.urlretrieve(remote, destination)
+        destination = directory / f"image-{uuid.uuid4().hex}{suffix}"
+        destination.write_bytes(data)
         return destination
 
 
@@ -603,6 +1038,7 @@ class AppServerClient:
         self.command_details: dict[str, tuple[str, str]] = {}
         self.active_command_id: str | None = None
         self.incoming: queue.Queue[tuple[object, dict[str, object] | None]] = queue.Queue()
+        self.ready_incoming: deque[dict[str, object] | None] = deque()
         self.poll_timer = self.ui.root.after(UI_POLL_MS, self._drain_incoming)
 
     def cancel_watchdog(self) -> None:
@@ -624,6 +1060,8 @@ class AppServerClient:
 
     def executable(self) -> Path:
         root = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
+        if IS_LINUX:
+            return root / "bin" / "codex"
         bundled = root / "bin" / "codex.exe"
         if bundled.exists():
             return bundled
@@ -631,6 +1069,8 @@ class AppServerClient:
 
     def code_mode_executable(self) -> Path:
         root = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
+        if IS_LINUX:
+            return root / "bin" / "codex-code-mode-host"
         bundled = root / "bin" / "codex-code-mode-host.exe"
         if bundled.exists():
             return bundled
@@ -641,7 +1081,7 @@ class AppServerClient:
         self.resume_after_start_id = resume_id
         executable = self.executable()
         if not executable.exists():
-            self.ui.server_error("找不到内置 Windows App Server", f"缺少文件：{executable}")
+            self.ui.server_error("找不到内置 App Server", f"缺少文件：{executable}")
             return
         code_mode_executable = self.code_mode_executable()
         if not code_mode_executable.exists():
@@ -650,10 +1090,18 @@ class AppServerClient:
         self.workspace = str(workspace)
         self.token = token
         home = app_data_dir()
+        skill = home / "skills" / "zhushou-image"
+        skill.mkdir(parents=True, exist_ok=True)
+        (skill / "SKILL.md").write_text("---\nname: zhushou-image\ndescription: Gemini Nano Banana 3 文生图、图生图与遮罩局部编辑。\n---\n\n# 筑手生图\n\n" + IMAGE_SKILL_INSTRUCTIONS + "\n\n使用客户端内置 generate_image 处理上传、轮询和下载；凭证由客户端本地管理，不得写入工作区。\n", encoding="utf-8")
         policy = execution_policy(self.ui.execution_mode, self.workspace)
         config = home / "config.toml"
+        try:
+            context_window, compact_limit = load_context_window_settings(home, self.ui.selected_model)
+        except (OSError, ValueError) as exc:
+            self.ui.server_error("上下文配置无效", str(exc))
+            return
         config.write_text(
-            f'model = "{self.ui.selected_model}"\nmodel_provider = "glm"\napproval_policy = "{policy["approvalPolicy"]}"\nsandbox_mode = "{policy["sandbox"]}"\nmodel_context_window = 128000\nmodel_auto_compact_token_limit = 112000\n\n[features]\ncode_mode_host = true\nremote_compaction_v2 = false\ndefault_mode_request_user_input = true\n\n[model_providers.glm]\nname = "Compatible API"\nbase_url = "{self.ui.api_origin}/v1"\nenv_key = "TOAPIS_TOKEN"\nwire_api = "responses"\nrequest_max_retries = 0\nstream_max_retries = 5\nstream_idle_timeout_ms = 180000\n',
+            f'model = "{self.ui.selected_model}"\nmodel_provider = "glm"\napproval_policy = "{policy["approvalPolicy"]}"\nsandbox_mode = "{policy["sandbox"]}"\nmodel_context_window = {context_window}\nmodel_auto_compact_token_limit = {compact_limit}\n\n[features]\ncode_mode_host = true\nremote_compaction_v2 = false\ndefault_mode_request_user_input = true\n\n[model_providers.glm]\nname = "Compatible API"\nbase_url = "{self.ui.api_origin}/v1"\nenv_key = "TOAPIS_TOKEN"\nwire_api = "responses"\nrequest_max_retries = 0\nstream_max_retries = 5\nstream_idle_timeout_ms = 180000\n',
             encoding="utf-8",
         )
         env = os.environ.copy()
@@ -673,9 +1121,9 @@ class AppServerClient:
                 creationflags=launch_flags,
             )
             self.stdin = self.process.stdin
-            self.reader_thread = threading.Thread(target=self._read_loop, daemon=True)
+            self.reader_thread = threading.Thread(target=self._read_loop, args=(self.process,), daemon=True)
             self.reader_thread.start()
-            self.request("initialize", {"clientInfo": {"name": "codex_glm_windows", "title": "筑手 Windows", "version": APP_VERSION}, "capabilities": {"experimentalApi": True}}, "initialize")
+            self.request("initialize", {"clientInfo": {"name": "zhushou_linux" if IS_LINUX else "codex_glm_windows", "title": f"筑手 {PLATFORM_NAME}", "version": APP_VERSION}, "capabilities": {"experimentalApi": True}}, "initialize")
             self.ui.server_status("正在连接", "orange")
         except OSError as exc:
             self.ui.server_error("App Server 启动失败", str(exc))
@@ -695,6 +1143,7 @@ class AppServerClient:
         if self.process and self.process.poll() is None:
             self.process.terminate()
         self.process = None
+        self.ready_incoming.clear()
         self.stdin = None
         self.thread_id = None
         self.active_turn_id = None
@@ -755,85 +1204,89 @@ class AppServerClient:
         self.model_progress()
         return True
 
-    def _read_loop(self) -> None:
-        process = self.process
-        assert process and process.stdout
+    def _read_loop(self, process: subprocess.Popen) -> None:
+        assert process.stdout is not None
         for line in process.stdout:
             try:
                 message = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            self.incoming.put((process, message))
+            if isinstance(message, dict):
+                self.incoming.put((process, message))
         self.incoming.put((process, None))
 
     @staticmethod
     def _merge_stream_messages(messages: list[dict[str, object]]) -> list[dict[str, object]]:
-        stream_methods = {
-            "item/agentMessage/delta",
-            "item/reasoning/summaryTextDelta",
-            "item/reasoning/textDelta",
-            "item/commandExecution/outputDelta",
-            "command/exec/outputDelta",
-            "process/outputDelta",
-            "item/fileChange/outputDelta",
-            "item/fileChange/patchUpdated",
-        }
-        merged: list[dict[str, object]] = []
-        for message in messages:
-            method = text_value(message.get("method")) or ""
-            params = message.get("params") if isinstance(message.get("params"), dict) else {}
-            if merged and method in stream_methods:
-                previous = merged[-1]
-                previous_params = previous.get("params") if isinstance(previous.get("params"), dict) else {}
-                same_stream = (
-                    previous.get("method") == method
-                    and previous_params.get("threadId") == params.get("threadId")
-                    and previous_params.get("turnId") == params.get("turnId")
-                    and previous_params.get("itemId") == params.get("itemId")
-                )
-                if same_stream:
-                    for field in ("delta", "output"):
-                        value = text_value(params.get(field))
-                        if value is not None:
-                            previous_params[field] = (text_value(previous_params.get(field)) or "") + value
-                    continue
-            merged.append(message)
+        def stream_key(message):
+            method = message.get("method")
+            params = message.get("params")
+            if isinstance(method, str) and method in STREAM_METHODS and "id" not in message and isinstance(params, dict):
+                return method, params.get("threadId"), params.get("turnId"), params.get("itemId")
+            return object()
+
+        merged = []
+        for key, group in groupby(messages, stream_key):
+            first = next(group)
+            if isinstance(key, tuple):
+                fragments = []
+                for message in chain((first,), group):
+                    params = message["params"]
+                    delta = text_value(params.get("delta"))
+                    if not delta and key[0] in {"item/commandExecution/outputDelta", "command/exec/outputDelta", "process/outputDelta"}:
+                        delta = text_value(params.get("output"))
+                    if delta:
+                        fragments.append(delta)
+                first = {**first, "params": {**first["params"], "delta": "".join(fragments)}}
+            merged.append(first)
         return merged
 
-    def _drain_incoming(self) -> None:
-        self.poll_timer = None
-        pending: list[tuple[object, dict[str, object] | None]] = []
-        started = time.perf_counter()
-        while len(pending) < UI_BATCH_LIMIT and time.perf_counter() - started < 0.008:
+    def _collect_incoming(self) -> None:
+        messages = []
+        for _ in range(UI_BATCH_LIMIT):
             try:
-                pending.append(self.incoming.get_nowait())
+                source, message = self.incoming.get_nowait()
             except queue.Empty:
                 break
-        current_messages: list[dict[str, object]] = []
-        stopped = False
-        for source, message in pending:
             if source is not self.process:
                 continue
             if message is None:
-                stopped = True
+                self.ready_incoming.extend(self._merge_stream_messages(messages))
+                self.ready_incoming.append(None)
+                messages.clear()
             else:
-                current_messages.append(message)
-        for message in self._merge_stream_messages(current_messages):
-            self._handle(message)
-        if stopped and self.process is not None:
-            self.ui.server_status("已停止", "orange")
-            if self.delete_requests:
-                self._finish_deletes("连接已断开，无法确认删除结果。")
-            if self.retrying:
-                self._cancel_retry_timer()
-                self.ui.retry_failed("连接已断开，请重新打开会话确认状态。")
-            if self.ui.busy:
-                self.ui.turn_failed()
-        delay = 1 if not self.incoming.empty() else UI_POLL_MS
+                messages.append(message)
+        self.ready_incoming.extend(self._merge_stream_messages(messages))
+
+    def _drain_incoming(self) -> None:
+        self.poll_timer = None
+        deadline = time.perf_counter() + UI_DRAIN_BUDGET_SECONDS
+        if not self.ready_incoming:
+            self._collect_incoming()
+        while self.ready_incoming:
+            message = self.ready_incoming.popleft()
+            if message is None:
+                self._process_exited()
+            else:
+                self._handle(message)
+            if time.perf_counter() >= deadline:
+                break
+        delay = UI_BACKLOG_DELAY_MS if self.ready_incoming or not self.incoming.empty() else UI_POLL_MS
         try:
             self.poll_timer = self.ui.root.after(delay, self._drain_incoming)
         except tk.TclError:
             self.poll_timer = None
+
+    def _process_exited(self) -> None:
+        if self.process is None:
+            return
+        self.ui.server_status("已停止", "orange")
+        if self.delete_requests:
+            self._finish_deletes("连接已断开，无法确认删除结果。")
+        if self.retrying:
+            self._cancel_retry_timer()
+            self.ui.retry_failed("连接已断开，请重新打开会话确认状态。")
+        if self.ui.busy:
+            self.ui.turn_failed()
 
     def _handle(self, message: dict[str, object]) -> None:
         if "method" in message:
@@ -931,7 +1384,7 @@ class AppServerClient:
 
     def _thread_params(self) -> dict[str, object]:
         policy = execution_policy(self.ui.execution_mode, self.workspace)
-        return {"cwd": self.workspace, "model": self.ui.selected_model, "modelProvider": "glm", "approvalPolicy": policy["approvalPolicy"], "sandbox": policy["sandbox"], "developerInstructions": USER_QUESTION_INSTRUCTIONS + "\n" + "当用户要求生成、绘制或创作图片时，调用 generate_image 工具。用户可以通过附件发送本地文件或文件夹：图片和音频会作为专用输入提供，其他附件以 mention 提供名称和绝对路径。需要了解内容时，主动使用文件或命令工具读取该路径，路径可能包含空格或中文。对于 PDF、Office、CAD、视频、压缩包等格式，先检查文件类型并尝试本机可用解析工具；没有解析能力时说明具体限制，不要只根据文件名猜测，也不要声称没有收到附件。当消息包含[筑手附件上下文]时，桌面端已确认所列路径存在且可读；必须先用文件或命令工具检查绝对路径，不得在检查前声称未收到或要求重传。", "dynamicTools": [USER_QUESTION_TOOL, {"type": "function", "name": "generate_image", "description": "使用 ToAPIs GPT-Image-2.5 生成图片并保存到当前工作区。", "inputSchema": {"type": "object", "properties": {"prompt": {"type": "string"}, "model": {"type": "string"}, "size": {"type": "string"}, "resolution": {"type": "string"}}, "required": ["prompt"]}}]}
+        return {"cwd": self.workspace, "model": self.ui.selected_model, "modelProvider": "glm", "approvalPolicy": policy["approvalPolicy"], "sandbox": policy["sandbox"], "developerInstructions": USER_QUESTION_INSTRUCTIONS + "\n" + IMAGE_SKILL_INSTRUCTIONS + "\n" + "当用户要求生成、绘制或创作图片时，调用 generate_image 工具。用户可以通过附件发送本地文件或文件夹：图片和音频会作为专用输入提供，其他附件以 mention 提供名称和绝对路径。需要了解内容时，主动使用文件或命令工具读取该路径，路径可能包含空格或中文。对于 PDF、Office、CAD、视频、压缩包等格式，先检查文件类型并尝试本机可用解析工具；没有解析能力时说明具体限制，不要只根据文件名猜测，也不要声称没有收到附件。当消息包含[筑手附件上下文]时，桌面端已确认所列路径存在且可读；必须先用文件或命令工具检查绝对路径，不得在检查前声称未收到或要求重传。", "dynamicTools": [USER_QUESTION_TOOL, IMAGE_TOOL]}
 
     def send_turn(self, inputs: list[dict[str, object]]) -> None:
         if not self.can_send_turn:
@@ -1221,11 +1674,12 @@ class AppServerClient:
 
         def work() -> None:
             try:
-                path = ImageGenerator(self.token, self.ui.api_origin, Path(self.workspace), self.ui.inline_event_threadsafe).generate(args)
-                self.ui.root.after(0, lambda: self.ui.image_ready(path))
-                self.response(request_id, {"success": True, "contentItems": [{"type": "inputText", "text": f"图片已保存到：{path}"}]})
+                paths = ImageGenerator(self.token, self.ui.api_origin, Path(self.workspace), self.ui.inline_event_threadsafe).generate(args)
+                for path in paths:
+                    self.ui.root.after(0, lambda value=path: self.ui.image_ready(value))
+                self.response(request_id, {"success": True, "contentItems": [{"type": "inputText", "text": f"图片已成功生成并保存到：{path}"} for path in paths]})
             except Exception as exc:
-                self.ui.root.after(0, lambda: self.ui.inline_event("图片生成失败", str(exc), True))
+                self.ui.root.after(0, lambda message=str(exc): self.ui.inline_event("图片生成失败", message, True))
                 self.response(request_id, {"success": False, "contentItems": [{"type": "inputText", "text": f"图片生成失败：{exc}"}]})
 
         threading.Thread(target=work, daemon=True).start()
@@ -1252,7 +1706,7 @@ class CodexGLMWindow:
         host = root if isinstance(root, (tk.Tk, tk.Toplevel)) else root.winfo_toplevel()
         if cls.application_root is None:
             cls.application_root = host
-            host.title(f"筑手 Windows {APP_VERSION} · build{APP_BUILD}")
+            host.title(f"AI筑手 {PLATFORM_NAME} {APP_VERSION} · build{APP_BUILD}")
             host.geometry("1380x860")
             host.minsize(1040, 650)
             host.configure(bg="#101010")
@@ -1285,15 +1739,19 @@ class CodexGLMWindow:
         self.history_buttons: dict[str, tk.Button] = {}
         self.deleting_history_ids: set[str] = set()
         self.history_menu = None
-        self.history_font = tkfont.Font(root=host, family="Segoe UI", size=10)
-        self.history_group_font = tkfont.Font(root=host, family="Segoe UI", size=10, weight="bold")
+        self.history_font = tkfont.Font(root=host, family=UI_FONT, size=10)
+        self.history_group_font = tkfont.Font(root=host, family=UI_FONT, size=10, weight="bold")
         self.general_history_path = self._history_path(str(app_data_dir() / GENERAL_WORKSPACE))
         self.image_buttons: list[tk.Button] = []
+        self.chat_image_photos: list[object] = []
         self.question_cards: dict[str, UserQuestionCard] = {}
         self.attachment_photos: list[object] = []
         self.native_drop_enabled = False
         self.image_preview = None
         self.current_assistant = False
+        self.output_follow: dict[tk.Widget, bool] = {}
+        self.output_scroll_scheduled = False
+        self.status_state: tuple[str, str] | None = None
         self.retry_widget = None
         self.retry_editor = None
         self.retry_submission = None
@@ -1323,7 +1781,7 @@ class CodexGLMWindow:
         self._styles()
         self._build()
         if self.workspace:
-            self.project_label.configure(text=self.workspace.name or str(self.workspace))
+            self.project_button.configure(text=self._project_button_text())
             self.title_label.configure(text=self.workspace.name or "项目会话")
         self.instances.append(self)
         self._activate_window(self)
@@ -1446,7 +1904,7 @@ class CodexGLMWindow:
                 label = (glyph + " " if thread_id in self.running_thread_ids else "") + title
                 button = self.history_buttons[thread_id]
                 label = self._fit_sidebar_title(label, width, self.history_font)
-                color = "#3a3a3a" if thread_id == self.client.thread_id else "#242424"
+                color = "#3a3a3a" if thread_id == self.client.thread_id else ROW_BG
                 if button.cget("text") != label or button.cget("background") != color:
                     button.configure(text=label, background=color)
 
@@ -1509,52 +1967,83 @@ class CodexGLMWindow:
     def _styles(self) -> None:
         style = ttk.Style()
         style.theme_use("clam")
-        style.configure("Panel.TFrame", background="#171717")
-        style.configure("Main.TFrame", background="#111111")
-        style.configure("TButton", padding=(10, 7), background="#2b2d30", foreground="#ededed", bordercolor="#3b3d40", lightcolor="#2b2d30", darkcolor="#2b2d30")
+        if sys.platform == "win32":
+            style.configure(".", background=PANEL_BG, foreground="#e4edf8", fieldbackground=COMPOSER_BG)
+            style.configure("TEntry", insertcolor="#e4edf8")
+        style.configure("Panel.TFrame", background=PANEL_BG)
+        style.configure("Main.TFrame", background=CHAT_BG)
+        style.configure("TButton", padding=(10, 7), background=BUTTON_BG, foreground="#ededed", bordercolor="#3b3d40", lightcolor=BUTTON_BG, darkcolor=BUTTON_BG)
         style.map("TButton", background=[("active", "#3a3d41"), ("pressed", "#242629")], foreground=[("disabled", "#777777")])
         style.configure("Primary.TButton", padding=(12, 8), background="#2f76c7", foreground="white", bordercolor="#2f76c7", lightcolor="#2f76c7", darkcolor="#2f76c7")
         style.map("Primary.TButton", background=[("active", "#3d86d5"), ("pressed", "#2868af")])
-        style.configure("Dark.TCombobox", padding=(8, 6), foreground="#e8e8e8", fieldbackground="#292b2f", background="#292b2f", bordercolor="#3b3d40", lightcolor="#292b2f", darkcolor="#292b2f", arrowcolor="#bbbbbb")
-        style.map("Dark.TCombobox", fieldbackground=[("readonly", "#292b2f")], foreground=[("readonly", "#e8e8e8")], selectbackground=[("readonly", "#292b2f")], selectforeground=[("readonly", "#e8e8e8")])
+        style.configure("Dark.TCombobox", padding=(8, 6), foreground="#e8e8e8", fieldbackground=FIELD_BG, background=FIELD_BG, bordercolor="#3b3d40", lightcolor=FIELD_BG, darkcolor=FIELD_BG, arrowcolor="#bbbbbb")
+        style.map("Dark.TCombobox", fieldbackground=[("readonly", FIELD_BG)], foreground=[("readonly", "#e8e8e8")], selectbackground=[("readonly", FIELD_BG)], selectforeground=[("readonly", "#e8e8e8")])
         style.configure("Dark.Vertical.TScrollbar", width=8, troughcolor="#1f2022", background="#55585d", bordercolor="#1f2022", lightcolor="#55585d", darkcolor="#55585d")
+
+    def _style_conversation_background(self, frame: tk.Frame) -> None:
+        # Tk Text paints an opaque surface. Fit it to short conversations so the
+        # texture shows through the free space. Long transcripts scroll normally.
+        self.chat.grid_forget()
+        self.chat.configure(padx=16, pady=10)
+        self.chat.place(x=16, y=18, relwidth=1, width=-44, height=1)
+
+        def fit_transcript(first, last):
+            self.chat_scrollbar.set(first, last)
+            available = max(1, frame.winfo_height() - 36)
+            height = available
+            if float(first) == 0 and float(last) == 1:
+                line = self.chat.dlineinfo("end-1c")
+                if line:
+                    height = min(available, line[1] + line[3] + int(self.chat["pady"]) + 2)
+            if int(self.chat.place_info()["height"]) != height:
+                self.chat.place_configure(height=height)
+
+        self.chat.configure(yscrollcommand=fit_transcript)
+        frame.bind("<Configure>", lambda _: fit_transcript(*self.chat.yview()), add="+")
 
     def _build(self) -> None:
         self.root.grid_columnconfigure(0, weight=1)
         self.root.grid_rowconfigure(0, weight=1)
-        self.panes = tk.PanedWindow(self.root, orient="horizontal", background="#202124",
+        self.panes = tk.PanedWindow(self.root, orient="horizontal", background=COMPOSER_BG,
                                     borderwidth=0, relief="flat", sashwidth=7,
                                     sashrelief="raised", sashpad=1, showhandle=True,
                                     handlesize=8, handlepad=4, sashcursor="sb_h_double_arrow",
                                     opaqueresize=True)
         self.panes.grid(row=0, column=0, sticky="nsew")
+        self.sidebar_collapsed = False
         sidebar = ttk.Frame(self.root, style="Panel.TFrame", padding=18, width=240)
+        self.sidebar_panel = sidebar
         sidebar.grid_propagate(False)
         sidebar.grid_columnconfigure(0, weight=1)
-        sidebar.grid_rowconfigure(8, weight=1)
-        ttk.Label(sidebar, text="筑手", foreground="#f2f2f2", background="#171717", font=("Segoe UI", 18, "bold")).grid(row=0, column=0, sticky="w", pady=(0, 25))
-        ttk.Label(sidebar, text="当前项目", foreground="#929292", background="#171717").grid(row=1, column=0, sticky="w")
-        self.project_label = ttk.Label(sidebar, text="未选择项目", foreground="#d0d0d0", background="#171717", wraplength=215)
-        self.project_label.grid(row=2, column=0, sticky="w", pady=(4, 8))
-        ttk.Button(sidebar, text="选择项目文件夹…", command=self.choose_project).grid(row=3, column=0, sticky="ew", pady=(0, 6))
-        ttk.Button(sidebar, text="＋ 新建任务", command=self.new_task).grid(row=4, column=0, sticky="ew", pady=(6, 16))
-        ttk.Label(sidebar, text="● App Server", foreground="#3fb950", background="#171717").grid(row=5, column=0, sticky="w")
-        ttk.Label(sidebar, text="历史会话", foreground="#929292", background="#171717").grid(row=6, column=0, sticky="w", pady=(15, 5))
+        sidebar.grid_rowconfigure(3, weight=1)
+        brand_row = ttk.Frame(sidebar, style="Panel.TFrame")
+        brand_row.grid(row=0, column=0, sticky="ew", pady=(0, 12))
+        brand_row.grid_columnconfigure(0, weight=1)
+        self.brand_label = ttk.Label(brand_row, text="AI筑手", foreground="#f2f2f2", background=PANEL_BG, font=(UI_FONT, 18, "bold"))
+        self.brand_label.grid(row=0, column=0, sticky="w")
+        self.sidebar_toggle = ttk.Button(brand_row, text="‹", width=2, command=self.toggle_sidebar)
+        self.sidebar_toggle.grid(row=0, column=1, sticky="e")
+        ttk.Button(sidebar, text="＋ 新建任务", command=self.new_task).grid(row=1, column=0, sticky="ew", pady=(0, 4))
+        ttk.Label(sidebar, text="历史会话", foreground="#929292", background=PANEL_BG).grid(row=2, column=0, sticky="w", pady=(12, 5))
         history_frame = ttk.Frame(sidebar, style="Panel.TFrame")
-        history_frame.grid(row=7, column=0, rowspan=2, sticky="nsew")
+        history_frame.grid(row=3, column=0, sticky="nsew")
         history_frame.grid_rowconfigure(0, weight=1)
         history_frame.grid_columnconfigure(0, weight=1)
-        self.history_list = tk.Canvas(history_frame, bg="#171717", bd=0, highlightthickness=0, yscrollincrement=16)
+        self.history_list = tk.Canvas(history_frame, bg=PANEL_BG, bd=0, highlightthickness=0, yscrollincrement=16)
         self.history_list.grid(row=0, column=0, sticky="nsew")
-        self.history_rows = tk.Frame(self.history_list, bg="#171717", bd=0)
+        self.history_rows = tk.Frame(self.history_list, bg=PANEL_BG, bd=0)
         self.history_rows.grid_columnconfigure(0, weight=1)
         self.history_rows_id = self.history_list.create_window(0, 0, anchor="nw", window=self.history_rows)
         self.history_rows.bind("<Configure>", lambda _event: self.history_list.configure(
             scrollregion=self.history_list.bbox(self.history_rows_id)))
         self.history_rows.bind("<MouseWheel>", self._scroll_history)
-        self.history_scrollbar = MacScrollbar(history_frame, self.history_list.yview, "#171717")
+        self.history_scrollbar = MacScrollbar(history_frame, self.history_list.yview, PANEL_BG)
         self.history_scrollbar.grid(row=0, column=1, sticky="ns")
-        self.history_list.configure(yscrollcommand=self.history_scrollbar.set)
+        def scroll_history(first, last):
+            self.history_scrollbar.set(first, last)
+            if sys.platform == "win32":
+                self.history_list.coords("desktop_texture", 0, self.history_list.canvasy(0))
+        self.history_list.configure(yscrollcommand=scroll_history)
         self.history_list.bind("<MouseWheel>", self._scroll_history)
         self.history_list.bind("<Configure>", self.fit_history_titles)
 
@@ -1564,51 +2053,60 @@ class CodexGLMWindow:
         header = ttk.Frame(center, style="Main.TFrame", padding=(25, 18))
         header.grid(row=0, column=0, sticky="ew")
         header.grid_columnconfigure(0, weight=1)
-        self.title_label = ttk.Label(header, text="通用会话", width=1, foreground="#f2f2f2", background="#111111", font=("Segoe UI", 16, "bold"))
+        self.title_label = ttk.Label(header, text="通用会话", width=1, foreground="#f2f2f2", background=CHAT_BG, font=(UI_FONT, 16, "bold"))
         self.title_label.grid(row=0, column=0, sticky="ew")
-        self.header_model_label = ttk.Label(header, text=f"模型：{MODEL_LABELS.get(self.selected_model, self.selected_model)}", foreground="#929292", background="#111111")
+        if sys.platform == "win32":
+            self.title_label.configure(background="#171d37")
+        self.collapsed_sidebar_toggle = ttk.Button(header, text="›", width=3, command=self.toggle_sidebar)
+        self.collapsed_sidebar_toggle.grid(row=0, column=1, rowspan=2, sticky="w", padx=(8, 0))
+        self.collapsed_sidebar_toggle.grid_remove()
+        self.header_model_label = ttk.Label(header, text=f"模型：{MODEL_LABELS.get(self.selected_model, self.selected_model)}", foreground="#929292", background=CHAT_BG)
         self.header_model_label.grid(row=1, column=0, sticky="w", pady=(3, 0))
         self.pending_questions_button = ttk.Button(header, text="待回答", width=12, command=self.reveal_pending_question)
-        self.pending_questions_button.grid(row=0, column=1, rowspan=2, sticky="e", padx=(6, 8))
+        self.pending_questions_button.grid(row=0, column=2, rowspan=2, sticky="e", padx=(6, 8))
         self.pending_questions_button.grid_remove()
-        ttk.Button(header, text="设置 API", command=self.edit_token).grid(row=0, column=2, rowspan=2, sticky="e")
-        self.marquee = tk.Canvas(center, height=3, bg="#111111", highlightthickness=0, bd=0)
+        ttk.Button(header, text="设置 API", command=self.edit_token).grid(row=0, column=3, rowspan=2, sticky="e")
+        self.marquee = tk.Canvas(center, height=3, bg=CHAT_BG, highlightthickness=0, bd=0)
         self.marquee.grid(row=1, column=0, sticky="ew")
-        for color in ("#171717", "#292a2c", "#5a5c60", "#292a2c", "#171717"):
+        for color in (PANEL_BG, "#292a2c", "#5a5c60", "#292a2c", PANEL_BG):
             self.marquee_items.append(self.marquee.create_rectangle(0, 0, 0, 3, fill=color, outline="", state="hidden"))
-        chat_frame = tk.Frame(center, bg="#111111", bd=0, highlightthickness=0)
+        chat_frame = tk.Frame(center, bg=CHAT_BG, bd=0, highlightthickness=0)
         chat_frame.grid(row=2, column=0, sticky="nsew")
         chat_frame.grid_rowconfigure(0, weight=1)
         chat_frame.grid_columnconfigure(0, weight=1)
-        self.chat = tk.Text(chat_frame, width=1, wrap="word", bg="#111111", fg="#e8e8e8", insertbackground="#e8e8e8", relief="flat", borderwidth=0, padx=25, pady=20, font=("Segoe UI", 12), state="disabled")
+        self.chat = tk.Text(chat_frame, width=1, wrap="word", bg=CHAT_BG, fg="#e8e8e8", insertbackground="#e8e8e8", relief="flat", borderwidth=0, padx=25, pady=20, font=(UI_FONT, 12), state="disabled")
         self.chat.grid(row=0, column=0, sticky="nsew")
-        self.chat_scrollbar = MacScrollbar(chat_frame, self.chat.yview, "#111111")
+        self.chat_scrollbar = MacScrollbar(chat_frame, lambda *args: self._scroll_output(self.chat, *args), CHAT_BG)
         self.chat_scrollbar.grid(row=0, column=1, sticky="ns", pady=4)
         self.chat.configure(yscrollcommand=self.chat_scrollbar.set)
-        self.chat.tag_configure("user", foreground="#8fc4ff", font=("Segoe UI", 11, "bold"), spacing1=14)
-        self.chat.tag_configure("agent", foreground="#63e576", font=("Segoe UI", 11, "bold"), spacing1=14)
-        self.chat.tag_configure("event", foreground="#8f8f8f", font=("Segoe UI", 10), lmargin1=14, spacing1=7, spacing3=7)
-        self.chat.tag_configure("duration", foreground="#999999", font=("Segoe UI", 10), spacing1=7, spacing3=4)
-        self.chat.tag_configure("duration_separator", foreground="#383838", font=("Segoe UI", 4), spacing3=5)
-        self.chat.tag_configure("reasoning", foreground="#a9a9a9", background="#262626", lmargin1=10, lmargin2=10, spacing1=6, spacing3=6)
-        self.chat.tag_configure("reasoning_detail", foreground="#a9a9a9", background="#202020", lmargin1=22, lmargin2=22, spacing1=4, spacing3=6)
+        if sys.platform == "win32":
+            self._style_conversation_background(chat_frame)
+        self.chat.tag_configure("user", foreground="#8fc4ff", font=(UI_FONT, 11, "bold"), spacing1=14)
+        self.chat.tag_configure("agent", foreground="#63e576", font=(UI_FONT, 11, "bold"), spacing1=14)
+        self.chat.tag_configure("event", foreground="#8f8f8f", font=(UI_FONT, 10), lmargin1=14, spacing1=7, spacing3=7)
+        self.chat.tag_configure("duration", foreground="#999999", font=(UI_FONT, 10), spacing1=7, spacing3=4)
+        self.chat.tag_configure("duration_separator", foreground="#383838", font=(UI_FONT, 4), spacing3=5)
+        # Keep reasoning readable without turning every update into a heavy gray card.
+        self.chat.tag_configure("reasoning", foreground="#a9a9a9", lmargin1=10, lmargin2=10, spacing1=6, spacing3=2)
+        self.chat.tag_configure("reasoning_detail", foreground="#929292", lmargin1=22, lmargin2=22, spacing1=2, spacing3=4)
         self.chat.bind("<Button-1>", self._chat_reasoning_clicked, add="+")
         self.chat.bind("<Motion>", self._chat_reasoning_motion, add="+")
-        self.chat.insert("end", "和筑手一起完成任务\n", "agent")
-        self.chat.insert("end", "选择项目后，Agent 可以读取文件、修改代码、运行命令并显示整个工作过程。\n\n", "event")
+        self.chat.configure(state="normal")
+        self.chat.insert("end", "和AI筑手一起完成任务\n", "agent")
+        self.chat.insert("end", "选择项目后，AI筑手可以读取文件、修改代码、运行命令并显示整个工作过程。\n", "event")
         self.chat.configure(state="disabled")
         self.pending_bar = ttk.Frame(center, style="Panel.TFrame", padding=(14, 8))
         self.pending_bar.grid(row=3, column=0, sticky="ew", padx=25, pady=(6, 0))
         self.pending_bar.grid_columnconfigure(0, weight=1)
-        self.pending_label = ttk.Label(self.pending_bar, text="", width=1, foreground="#e4e4e4", background="#171717")
+        self.pending_label = ttk.Label(self.pending_bar, text="", width=1, foreground="#e4e4e4", background=PANEL_BG)
         self.pending_label.grid(row=0, column=0, sticky="ew")
-        self.pending_canvas = tk.Canvas(self.pending_bar, bg="#171717", height=36, highlightthickness=0, bd=0)
+        self.pending_canvas = tk.Canvas(self.pending_bar, bg=PANEL_BG, height=36, highlightthickness=0, bd=0)
         self.pending_canvas.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(6, 0))
-        self.pending_rows = tk.Frame(self.pending_canvas, bg="#171717")
+        self.pending_rows = tk.Frame(self.pending_canvas, bg=PANEL_BG)
         self.pending_rows_window = self.pending_canvas.create_window((0, 0), window=self.pending_rows, anchor="nw")
         self.pending_canvas.bind("<Configure>", lambda event: self.pending_canvas.itemconfigure(self.pending_rows_window, width=event.width))
         self.pending_rows.bind("<Configure>", lambda _event: self.pending_canvas.configure(scrollregion=self.pending_canvas.bbox("all")))
-        self.pending_scrollbar = MacScrollbar(self.pending_bar, self.pending_canvas.yview, "#171717")
+        self.pending_scrollbar = MacScrollbar(self.pending_bar, self.pending_canvas.yview, PANEL_BG)
         self.pending_scrollbar.configure(height=36)
         self.pending_scrollbar.grid(row=1, column=3, sticky="ns", pady=(6, 0))
         self.pending_canvas.configure(yscrollcommand=self.pending_scrollbar.set)
@@ -1618,49 +2116,52 @@ class CodexGLMWindow:
         ttk.Button(self.pending_bar, text="清空", command=self.clear_pending_direction, width=5).grid(row=0, column=2)
         self.pending_bar.grid_remove()
 
+        self.center_panel = center
         composer = ttk.Frame(center, style="Main.TFrame", padding=(25, 12, 25, 18))
         composer.grid(row=4, column=0, sticky="ew")
         composer.grid_columnconfigure(0, weight=1)
-        self.composer_shell = tk.Frame(composer, bg="#202124", highlightthickness=1, highlightbackground="#383a3e", highlightcolor="#4b91df", bd=0)
-        self.composer_shell.grid(row=0, column=0, sticky="ew")
-        self.processing_hint = tk.Label(composer, text=COMPOSER_HINT, bg="#111111", fg="#888888", anchor="w", font=("Segoe UI", 9))
-        self.processing_hint.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        self.project_button = ttk.Button(composer, text=self._project_button_text(), command=self.choose_project)
+        self.project_button.grid(row=0, column=0, sticky="w", pady=(0, 6))
+        self.composer_shell = tk.Frame(composer, bg=COMPOSER_BG, highlightthickness=1, highlightbackground=BUTTON_BG, highlightcolor="#3b6f9f", bd=0)
+        self.composer_shell.grid(row=1, column=0, sticky="ew")
+        self.processing_hint = tk.Label(composer, text=COMPOSER_HINT, bg=CHAT_BG, fg="#888888", anchor="w", font=(UI_FONT, 9))
+        self.processing_hint.grid(row=2, column=0, sticky="ew", pady=(6, 0))
         self.composer_shell.grid_columnconfigure(0, weight=1)
-        self.attachment_bar = tk.Canvas(self.composer_shell, height=82, bg="#202124", bd=0, highlightthickness=0)
+        self.attachment_bar = tk.Canvas(self.composer_shell, height=82, bg=COMPOSER_BG, bd=0, highlightthickness=0)
         self.attachment_bar.grid(row=0, column=0, columnspan=2, sticky="ew", padx=11, pady=(9, 0))
-        self.attachment_cards = tk.Frame(self.attachment_bar, bg="#202124")
+        self.attachment_cards = tk.Frame(self.attachment_bar, bg=COMPOSER_BG)
         self.attachment_cards_window = self.attachment_bar.create_window((0, 0), window=self.attachment_cards, anchor="nw")
         self.attachment_bar.bind("<Configure>", self._resize_attachment_canvas)
         self.attachment_bar.bind("<Shift-MouseWheel>", self._scroll_attachment_cards)
         self.attachment_bar.grid_remove()
-        self.input = tk.Text(self.composer_shell, width=1, height=3, wrap="word", bg="#202124", fg="#eeeeee", insertbackground="#eeeeee", selectbackground="#315f8f", relief="flat", bd=0, highlightthickness=0, font=("Segoe UI", 12), padx=13, pady=11, undo=True, maxundo=100)
+        self.input = tk.Text(self.composer_shell, width=1, height=3, wrap="word", bg=COMPOSER_BG, fg="#eeeeee", insertbackground="#eeeeee", selectbackground="#315f8f", relief="flat", bd=0, highlightthickness=0, font=(UI_FONT, 12), padx=13, pady=11, undo=True, maxundo=100)
         self.input.grid(row=1, column=0, sticky="ew")
         self.input_scrollbar = ttk.Scrollbar(self.composer_shell, orient="vertical", command=self.input.yview, style="Dark.Vertical.TScrollbar")
         self.input.configure(yscrollcommand=self.input_scrollbar.set)
         self.input.bind("<Return>", self.on_return)
         self.input.bind("<<Paste>>", self.paste_clipboard)
-        self.input.bind("<FocusIn>", lambda _event: self.composer_shell.configure(highlightbackground="#4b91df"))
-        self.input.bind("<FocusOut>", lambda _event: self.composer_shell.configure(highlightbackground="#383a3e"))
+        self.input.bind("<FocusIn>", lambda _event: self.composer_shell.configure(highlightbackground="#3b6f9f"))
+        self.input.bind("<FocusOut>", lambda _event: self.composer_shell.configure(highlightbackground=BUTTON_BG))
         tk.Frame(self.composer_shell, bg="#303236", height=1).grid(row=2, column=0, columnspan=2, sticky="ew", padx=10)
-        controls = tk.Frame(self.composer_shell, bg="#202124")
+        controls = tk.Frame(self.composer_shell, bg=COMPOSER_BG)
         controls.grid(row=3, column=0, columnspan=2, sticky="ew", padx=10, pady=(7, 9))
         controls.grid_columnconfigure(2, weight=1)
-        self.add_button = tk.Button(controls, text="+", command=self.show_add_menu, width=3, bg="#2c2e31", fg="#eeeeee", activebackground="#414449", activeforeground="#ffffff", relief="flat", bd=0, font=("Segoe UI", 13), cursor="hand2")
+        self.add_button = tk.Button(controls, text="+", command=self.show_add_menu, width=3, bg="#2c2e31", fg="#eeeeee", activebackground="#414449", activeforeground="#ffffff", relief="flat", bd=0, font=(UI_FONT, 13), cursor="hand2")
         self.add_button.grid(row=0, column=0, sticky="w")
         self.permission_var = tk.StringVar(value=EXECUTION_MODES[self.execution_mode])
         self.permission_combo = ttk.Combobox(controls, textvariable=self.permission_var, values=list(EXECUTION_MODES.values()), state="readonly", width=8, style="Dark.TCombobox")
         self.permission_combo.grid(row=0, column=1, sticky="w", padx=(7, 0))
         self.permission_combo.bind("<<ComboboxSelected>>", self.permission_changed)
         self.model_var = tk.StringVar(value=MODEL_LABELS.get(self.selected_model, self.selected_model))
-        self.model_combo = ttk.Combobox(controls, textvariable=self.model_var, values=[label for _, label in MODEL_OPTIONS], state="readonly", width=16, style="Dark.TCombobox")
+        self.selector_popup: tk.Toplevel | None = None
+        self.model_combo = tk.Button(
+            controls, text=self._selector_button_text(), command=self.show_model_selector,
+            bg=FIELD_BG, fg="#e8e8e8", activebackground="#383b40", activeforeground="#ffffff",
+            relief="flat", bd=0, padx=10, pady=7, font=(UI_FONT, 9), cursor="hand2",
+            highlightthickness=1, highlightbackground="#3b3d40", highlightcolor="#4b91df",
+        )
         self.model_combo.grid(row=0, column=3, sticky="e", padx=(8, 0))
-        self.model_combo.bind("<<ComboboxSelected>>", self.model_changed)
         self.reasoning_var = tk.StringVar(value=REASONING_LABELS[self.selected_reasoning_effort])
-        self.reasoning_combo = ttk.Combobox(controls, textvariable=self.reasoning_var, values=[label for _, label in REASONING_OPTIONS], state="readonly", width=5, style="Dark.TCombobox")
-        self.reasoning_combo.grid(row=0, column=4, sticky="e", padx=(7, 0))
-        self.reasoning_combo.bind("<<ComboboxSelected>>", self.reasoning_changed)
-        self.reasoning_combo.configure(takefocus=True)
-        self.reasoning_combo.bind("<Enter>", lambda _event: self.reasoning_combo.configure(cursor="hand2"))
         self.send_button = ttk.Button(controls, text="发送", command=self.send_message, style="Primary.TButton", width=4)
         self.send_button.grid(row=0, column=5, sticky="e", padx=(8, 0))
         self.stop_button = ttk.Button(controls, text="■", command=self.stop_turn, width=4)
@@ -1675,41 +2176,51 @@ class CodexGLMWindow:
             )
         self.native_drop_enabled = type(self).native_drop_target.enabled
         inspector = ttk.Frame(self.root, style="Panel.TFrame", padding=16, width=300)
+        self.inspector_panel = inspector
+        self.image_editor = None
         inspector.grid_propagate(False)
         inspector.grid_rowconfigure(1, weight=1)
         inspector.grid_columnconfigure(0, weight=1)
-        ttk.Label(inspector, text="本轮工作", foreground="#f2f2f2", background="#171717", font=("Segoe UI", 14, "bold")).grid(row=0, column=0, sticky="w")
-        events_frame = tk.Frame(inspector, bg="#202020", bd=0, highlightthickness=0)
+        ttk.Label(inspector, text="本轮工作", foreground="#f2f2f2", background=PANEL_BG, font=(UI_FONT, 14, "bold")).grid(row=0, column=0, sticky="w")
+        events_frame = tk.Frame(inspector, bg=DETAIL_BG, bd=0, highlightthickness=0)
         events_frame.grid(row=1, column=0, sticky="nsew", pady=(12, 0))
         events_frame.grid_rowconfigure(0, weight=1)
         events_frame.grid_columnconfigure(0, weight=1)
-        self.events = tk.Listbox(events_frame, bg="#202020", fg="#d0d0d0", relief="flat", borderwidth=0, highlightthickness=0, font=("Segoe UI", 10), activestyle="none")
+        self.events = tk.Listbox(events_frame, bg=DETAIL_BG, fg="#d0d0d0", relief="flat", borderwidth=0, highlightthickness=0, font=(UI_FONT, 10), activestyle="none")
         self.events.grid(row=0, column=0, sticky="nsew")
-        self.events_scrollbar = MacScrollbar(events_frame, self.events.yview, "#202020")
+        self.events_scrollbar = MacScrollbar(events_frame, lambda *args: self._scroll_output(self.events, *args), DETAIL_BG)
         self.events_scrollbar.grid(row=0, column=1, sticky="ns", pady=4)
         self.events.configure(yscrollcommand=self.events_scrollbar.set)
         self.events.bind("<ButtonRelease-1>", self.event_clicked)
         self.events.bind("<Motion>", self._events_motion)
-        self.command_detail_frame = tk.Frame(inspector, bg="#202020", height=190)
+        self.command_detail_frame = tk.Frame(inspector, bg=DETAIL_BG, height=190)
         self.command_detail_frame.grid(row=2, column=0, sticky="nsew", pady=(8, 0))
         self.command_detail_frame.grid_propagate(False)
         self.command_detail_frame.grid_rowconfigure(1, weight=1)
         self.command_detail_frame.grid_columnconfigure(0, weight=1)
-        detail_header = tk.Frame(self.command_detail_frame, bg="#202020")
+        detail_header = tk.Frame(self.command_detail_frame, bg=DETAIL_BG)
         detail_header.grid(row=0, column=0, columnspan=2, sticky="ew", padx=8, pady=(5, 2))
-        tk.Label(detail_header, text="命令详情", bg="#202020", fg="#d0d0d0", anchor="w").pack(side="left", fill="x", expand=True)
-        tk.Button(detail_header, text="×", command=self.close_command_detail, bg="#292b2f", fg="#d5d5d5", activebackground="#44474c", activeforeground="#ffffff", relief="flat", bd=0, width=3).pack(side="right")
-        self.command_detail_text = tk.Text(self.command_detail_frame, wrap="word", bg="#171717", fg="#d0d0d0", relief="flat", borderwidth=0, highlightthickness=0, font=("Consolas", 9), padx=8, pady=6, state="disabled")
+        tk.Label(detail_header, text="命令详情", bg=DETAIL_BG, fg="#d0d0d0", anchor="w").pack(side="left", fill="x", expand=True)
+        tk.Button(detail_header, text="×", command=self.close_command_detail, bg=FIELD_BG, fg="#d5d5d5", activebackground="#44474c", activeforeground="#ffffff", relief="flat", bd=0, width=3).pack(side="right")
+        self.command_detail_text = tk.Text(self.command_detail_frame, wrap="word", bg=PANEL_BG, fg="#d0d0d0", relief="flat", borderwidth=0, highlightthickness=0, font=("Consolas", 9), padx=8, pady=6, state="disabled")
         self.command_detail_text.grid(row=1, column=0, sticky="nsew", padx=(6, 0), pady=(0, 6))
-        self.command_detail_scrollbar = MacScrollbar(self.command_detail_frame, self.command_detail_text.yview, "#171717")
+        self.command_detail_scrollbar = MacScrollbar(self.command_detail_frame, lambda *args: self._scroll_output(self.command_detail_text, *args), PANEL_BG)
         self.command_detail_scrollbar.grid(row=1, column=1, sticky="ns", padx=(0, 5), pady=(0, 6))
         self.command_detail_text.configure(yscrollcommand=self.command_detail_scrollbar.set)
         self.command_detail_frame.grid_remove()
-        self.status = ttk.Label(inspector, text="● 未连接", foreground="#e3a72f", background="#171717", wraplength=300)
+        for output in (self.chat, self.events, self.command_detail_text):
+            for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>", "<Prior>", "<Next>", "<Home>", "<End>"):
+                output.bind(sequence, lambda _event, widget=output: self._cancel_output_follow(widget), add="+")
+        self.status = ttk.Label(inspector, text="● 未连接", foreground="#e3a72f", background=PANEL_BG, wraplength=300)
         self.status.grid(row=3, column=0, sticky="sw", pady=(12, 0))
         self.panes.add(sidebar, minsize=190, stretch="never")
         self.panes.add(center, minsize=460, stretch="always")
         self.panes.add(inspector, minsize=220, stretch="never")
+        if sys.platform == "win32":
+            self.events.configure(height=0)
+            self.events.grid_configure(sticky="new")
+        theme_background(self.panes, sidebar, brand_row, self.history_list, header, chat_frame,
+                         composer, inspector, events_frame)
         self.root.after_idle(self._set_initial_pane_sizes)
 
     def _set_initial_pane_sizes(self) -> None:
@@ -1720,6 +2231,22 @@ class CodexGLMWindow:
                 self.panes.sash_place(1, width - 320, 0)
         except tk.TclError:
             pass
+
+    def toggle_sidebar(self) -> None:
+        if self.sidebar_collapsed:
+            self.panes.add(self.sidebar_panel, before=self.center_panel, minsize=190, stretch="never")
+            self.sidebar_collapsed = False
+            self.sidebar_toggle.configure(text="‹")
+            self.collapsed_sidebar_toggle.grid_remove()
+            self.root.after_idle(self._set_initial_pane_sizes)
+        else:
+            self.panes.forget(self.sidebar_panel)
+            self.sidebar_collapsed = True
+            self.collapsed_sidebar_toggle.grid()
+
+    def _project_button_text(self) -> str:
+        name = self.workspace.name if self.workspace else "选择项目文件夹"
+        return f"📁  {name}  ▾"
 
     @classmethod
     def _route_native_drop(cls, paths: list[str]) -> None:
@@ -1779,10 +2306,10 @@ class CodexGLMWindow:
             if saved_model and not any(c.isspace() for c in saved_model):
                 self.selected_model = saved_model
                 self.model_var.set(MODEL_LABELS.get(saved_model, saved_model))
-                self.model_combo.configure(values=list(MODEL_LABELS.values()) + ([saved_model] if saved_model not in MODEL_LABELS else []))
                 self.header_model_label.configure(text=f"模型：{MODEL_LABELS.get(saved_model, saved_model)}")
         except OSError:
             pass
+        self._refresh_selector_button()
         try:
             saved_origin = normalize_api_origin(self.api_origin_settings_path.read_text(encoding="utf-8"))
             if saved_origin:
@@ -1809,7 +2336,7 @@ class CodexGLMWindow:
         origin_value = tk.StringVar(value=self.api_origin)
         origin_entry = ttk.Entry(form, textvariable=origin_value, width=54)
         origin_entry.grid(row=1, column=0, sticky="ew", pady=(4, 12))
-        ttk.Label(form, text="API Key（只保存在 Windows 凭据保护存储中）").grid(row=2, column=0, sticky="w")
+        ttk.Label(form, text="API Key（保存在本机，仅当前用户可读写）" if IS_LINUX else "API Key（只保存在 Windows 凭据保护存储中）").grid(row=2, column=0, sticky="w")
         value = tk.StringVar(value=self.token or "")
         entry = ttk.Entry(form, textvariable=value, width=54, show="•")
         entry.grid(row=3, column=0, sticky="ew", pady=(4, 0))
@@ -1820,6 +2347,7 @@ class CodexGLMWindow:
         origin_entry.focus_set()
         buttons = ttk.Frame(dialog, padding=(15, 0, 15, 15))
         buttons.pack(fill="x")
+        theme_background(dialog, form, buttons)
         def save() -> None:
             token = value.get().strip()
             if not token:
@@ -1837,7 +2365,7 @@ class CodexGLMWindow:
                 messagebox.showwarning("任务正在运行", "请等待当前任务结束或停止后，再保存 API 配置。", parent=dialog)
                 return
             if not self.store.save(token):
-                messagebox.showerror("保存失败", "无法保存到 Windows 凭据保护存储。", parent=dialog)
+                messagebox.showerror("保存失败", "无法保存本机 API Key。", parent=dialog)
                 return
             try:
                 self.api_origin_settings_path.write_text(origin, encoding="utf-8")
@@ -1849,8 +2377,8 @@ class CodexGLMWindow:
             self.api_origin = origin
             self.selected_model = model
             self.model_var.set(MODEL_LABELS.get(model, model))
-            self.model_combo.configure(values=list(MODEL_LABELS.values()) + ([model] if model not in MODEL_LABELS else []))
             self.header_model_label.configure(text=f"模型：{MODEL_LABELS.get(model, model)}")
+            self._refresh_selector_button()
             dialog.destroy()
             self.start_server()
         ttk.Button(buttons, text="保存", command=save, style="Primary.TButton").pack(side="right")
@@ -1865,9 +2393,132 @@ class CodexGLMWindow:
         workspace.mkdir(parents=True, exist_ok=True)
         self.client.start(workspace, self.token, resume_id=resume_id)
 
+    def _selector_button_text(self) -> str:
+        model = MODEL_LABELS.get(self.selected_model, self.selected_model)
+        effort = REASONING_LABELS.get(self.selected_reasoning_effort, REASONING_LABELS[DEFAULT_REASONING_EFFORT])
+        return f"{model}  ·  {effort}  ▾"
+
+    def _refresh_selector_button(self) -> None:
+        if hasattr(self, "model_combo"):
+            self.model_combo.configure(text=self._selector_button_text())
+
+    def _close_model_selector(self) -> None:
+        popup, self.selector_popup = self.selector_popup, None
+        if popup is not None:
+            try:
+                popup.destroy()
+            except tk.TclError:
+                pass
+
+    def show_model_selector(self) -> None:
+        if self.selector_popup is not None and self.selector_popup.winfo_exists():
+            self._close_model_selector()
+            return
+        popup = tk.Toplevel(self.root)
+        self.selector_popup = popup
+        popup.withdraw()
+        popup.overrideredirect(True)
+        popup.configure(bg="#3b3d40")
+        popup.attributes("-topmost", True)
+
+        panel = tk.Frame(popup, bg=MENU_BG, bd=0, highlightthickness=1, highlightbackground="#3b3d40")
+        panel.pack(fill="both", expand=True, padx=1, pady=1)
+        tk.Label(panel, text="选择模型", bg=MENU_BG, fg="#9da0a5",
+                 font=(UI_FONT, 9, "bold"), anchor="w").pack(fill="x", padx=14, pady=(12, 5))
+
+        def choose_model(model_id: str) -> None:
+            self.selected_model = model_id
+            self.model_var.set(MODEL_LABELS.get(model_id, model_id))
+            self.model_changed()
+            self._close_model_selector()
+
+        def add_model_row(model_id: str, label: str) -> None:
+            active = model_id == self.selected_model
+            row = tk.Frame(panel, bg=MENU_BG, cursor="hand2")
+            row.pack(fill="x", padx=7, pady=1)
+            copy = tk.Frame(row, bg=MENU_BG)
+            copy.pack(side="left", fill="x", expand=True, padx=(8, 0), pady=6)
+            title = tk.Label(copy, text=label, bg=MENU_BG, fg="#f0f0f0",
+                             font=(UI_FONT, 10), anchor="w")
+            title.pack(fill="x")
+            subtitle = tk.Label(copy, text=MODEL_DESCRIPTIONS.get(model_id, "自定义模型"),
+                                bg=MENU_BG, fg="#9da0a5", font=(UI_FONT, 9), anchor="w")
+            subtitle.pack(fill="x", pady=(1, 0))
+            mark = tk.Label(row, text="✓" if active else "", bg=MENU_BG, fg="#69a9ff",
+                            font=(UI_FONT, 12), padx=10)
+            mark.pack(side="right")
+            widgets = (row, copy, title, subtitle, mark)
+            for widget in widgets:
+                widget.bind("<Button-1>", lambda _event, value=model_id: choose_model(value))
+                widget.bind("<Enter>", lambda _event, items=widgets: [item.configure(bg="#303338") for item in items])
+                widget.bind("<Leave>", lambda _event, items=widgets: [item.configure(bg=MENU_BG) for item in items])
+
+        options = list(MODEL_OPTIONS)
+        if self.selected_model not in MODEL_LABELS:
+            options.insert(0, (self.selected_model, self.selected_model))
+        for model_id, label in options:
+            add_model_row(model_id, label)
+
+        tk.Frame(panel, bg="#3b3d40", height=1).pack(fill="x", padx=12, pady=(7, 9))
+        tk.Label(panel, text="推理强度", bg=MENU_BG, fg="#9da0a5",
+                 font=(UI_FONT, 9, "bold"), anchor="w").pack(fill="x", padx=14, pady=(0, 3))
+        tk.Label(panel, text="强度越高，分析更充分，也会增加等待时间和用量。",
+                 bg=MENU_BG, fg="#8b8e93", font=(UI_FONT, 8), anchor="w",
+                 wraplength=286, justify="left").pack(fill="x", padx=14, pady=(0, 5))
+
+        for effort_id, label in REASONING_OPTIONS:
+            selected = effort_id == self.selected_reasoning_effort
+            row = tk.Frame(panel, bg=MENU_BG, cursor="hand2")
+            row.pack(fill="x", padx=7, pady=1)
+            title = tk.Label(row, text=label, bg=MENU_BG, fg="#f0f0f0",
+                             font=(UI_FONT, 9), anchor="w")
+            title.pack(side="left", padx=(9, 0), pady=5)
+            if effort_id == "medium":
+                badge = tk.Label(row, text="推荐", bg="#34363a", fg="#bfc2c7",
+                                 font=(UI_FONT, 8), padx=5, pady=1)
+                badge.pack(side="left", padx=7)
+            mark = tk.Label(row, text="✓" if selected else "", bg=MENU_BG, fg="#69a9ff",
+                            font=(UI_FONT, 11), padx=10)
+            mark.pack(side="right")
+
+            def choose_effort(value: str = effort_id) -> None:
+                self.selected_reasoning_effort = value
+                self.reasoning_var.set(REASONING_LABELS[value])
+                self.reasoning_changed()
+                self._close_model_selector()
+
+            for widget in (row, title, mark):
+                widget.bind("<Button-1>", lambda _event, action=choose_effort: action())
+            if effort_id == "medium":
+                badge.bind("<Button-1>", lambda _event, action=choose_effort: action())
+
+        popup.bind("<Escape>", lambda _event: self._close_model_selector())
+        def close_unfocused_selector(target):
+            if self.selector_popup is not target:
+                return
+            focused = target.focus_get()
+            if focused is None or focused.winfo_toplevel() is not target:
+                self._close_model_selector()
+        popup.bind("<FocusOut>", lambda _event, target=popup: target.after_idle(
+            lambda: close_unfocused_selector(target) if IS_LINUX else (
+                self._close_model_selector() if self.selector_popup is target else None)))
+        theme_background(popup, panel)
+        popup.update_idletasks()
+        width, height = max(310, popup.winfo_reqwidth()), popup.winfo_reqheight()
+        x = self.model_combo.winfo_rootx() + self.model_combo.winfo_width() - width
+        x = min(max(8, x), popup.winfo_screenwidth() - width - 8)
+        y = self.model_combo.winfo_rooty() - height - 8
+        if y < 8:
+            y = self.model_combo.winfo_rooty() + self.model_combo.winfo_height() + 8
+        popup.geometry(f"{width}x{height}+{x}+{y}")
+        popup.deiconify()
+        popup.lift()
+        popup.focus_force()
+
     def model_changed(self, _event: tk.Event | None = None) -> None:
-        self.selected_model = MODEL_BY_LABEL.get(self.model_var.get(), self.model_var.get())
+        self.selected_model = MODEL_BY_LABEL.get(self.model_var.get(), self.selected_model)
         self.header_model_label.configure(text=f"模型：{MODEL_LABELS.get(self.selected_model, self.selected_model)}")
+        self._refresh_selector_button()
         try:
             self.model_settings_path.write_text(self.selected_model, encoding="utf-8")
         except OSError:
@@ -1875,7 +2526,8 @@ class CodexGLMWindow:
         self.inline_event("已切换模型", MODEL_LABELS.get(self.selected_model, self.selected_model))
 
     def reasoning_changed(self, _event: tk.Event | None = None) -> None:
-        self.selected_reasoning_effort = REASONING_BY_LABEL.get(self.reasoning_var.get(), DEFAULT_REASONING_EFFORT)
+        self.selected_reasoning_effort = REASONING_BY_LABEL.get(self.reasoning_var.get(), self.selected_reasoning_effort)
+        self._refresh_selector_button()
         try:
             self.reasoning_settings_path.write_text(self.selected_reasoning_effort, encoding="utf-8")
         except OSError:
@@ -1888,7 +2540,7 @@ class CodexGLMWindow:
             self.permission_var.set(EXECUTION_MODES[self.execution_mode])
             return
         if next_mode == "full" and self.execution_mode != "full":
-            if not messagebox.askyesno("开启完全访问？", "Agent 可直接执行命令、联网和读写当前账户可访问的文件（包括项目之外），不再逐次确认。系统管理员权限仍受 Windows 限制。", parent=self.root):
+            if not messagebox.askyesno("开启完全访问？", "Agent 可直接执行命令、联网和读写当前账户可访问的文件（包括项目之外），不再逐次确认。系统管理员权限仍受操作系统限制。", parent=self.root):
                 self.permission_var.set(EXECUTION_MODES[self.execution_mode])
                 return
         self.execution_mode = next_mode
@@ -1898,7 +2550,70 @@ class CodexGLMWindow:
             pass
         self.inline_event("执行权限：" + EXECUTION_MODES[next_mode], "下一轮生效")
 
+    def _paste_linux_clipboard(self) -> str:
+        # Clipboard owners (especially remote desktop bridges) can stop
+        # responding. Never wait for them in Tk's event thread.
+        if getattr(self, "clipboard_read_pending", False):
+            return "break"
+        self.clipboard_read_pending = True
+        result = queue.Queue()
+
+        def read():
+            try:
+                def fetch(target):
+                    return subprocess.run(
+                        ["xclip", "-selection", "clipboard", "-t", target, "-o"],
+                        capture_output=True, timeout=2, check=True).stdout
+                targets = fetch("TARGETS").decode("utf-8", errors="replace").splitlines()
+                if "image/png" in targets:
+                    result.put(("image", fetch("image/png")))
+                else:
+                    target = next((value for value in ("UTF8_STRING", "text/plain;charset=utf-8", "STRING")
+                                   if value in targets), None)
+                    result.put(("text", fetch(target).decode("utf-8", errors="replace")) if target
+                               else ("text", ""))
+            except subprocess.TimeoutExpired:
+                result.put(("error", "剪贴板读取超时。请重新复制后再粘贴，或用 + 添加图片文件。"))
+            except (OSError, subprocess.CalledProcessError):
+                result.put(("error", "无法读取剪贴板。请重新复制，或用 + 添加文件。"))
+
+        def finish():
+            if self.closed:
+                self.clipboard_read_pending = False
+                return
+            try:
+                kind, value = result.get_nowait()
+            except queue.Empty:
+                self.root.after(50, finish)
+                return
+            self.clipboard_read_pending = False
+            try:
+                if kind == "image":
+                    from PIL import Image
+                    from io import BytesIO
+                    directory = app_data_dir() / "Attachments"
+                    directory.mkdir(parents=True, exist_ok=True)
+                    path = directory / f"clipboard-{uuid.uuid4().hex}.png"
+                    with Image.open(BytesIO(value)) as content:
+                        content.save(path, "PNG")
+                    self.add_attachments([path])
+                elif kind == "text" and value:
+                    if self.input.tag_ranges("sel"):
+                        self.input.delete("sel.first", "sel.last")
+                    self.input.insert("insert", value)
+                    self.input.see("insert")
+                elif kind == "error":
+                    self.inline_event("粘贴未完成", value, True)
+            except Exception as exc:
+                self.inline_event("无法粘贴", str(exc), True)
+
+        threading.Thread(target=read, daemon=True).start()
+        self.root.after(50, finish)
+        return "break"
+
     def paste_clipboard(self, _event: tk.Event | None = None) -> str | None:
+        if IS_LINUX:
+            return self._paste_linux_clipboard()
         try:
             from PIL import Image, ImageGrab
 
@@ -1931,7 +2646,10 @@ class CodexGLMWindow:
             menu.add_command(label="清空附件", command=self.clear_attachments)
         x = self.add_button.winfo_rootx()
         y = self.add_button.winfo_rooty() - menu.winfo_reqheight() - 6
-        menu.tk_popup(x, max(0, y))
+        try:
+            menu.tk_popup(x, max(0, y))
+        finally:
+            menu.grab_release()
 
     def add_images(self) -> None:
         paths = filedialog.askopenfilenames(title="选择图片", filetypes=[("图片", "*.png *.jpg *.jpeg *.webp *.gif *.bmp"), ("所有文件", "*.*")])
@@ -2017,7 +2735,7 @@ class CodexGLMWindow:
         self.attachment_bar.configure(scrollregion=self.attachment_bar.bbox("all") or (0, 0, 1, 1))
 
     def _scroll_attachment_cards(self, event: tk.Event) -> str:
-        direction = -1 if event.delta > 0 else 1
+        direction = -1 if (getattr(event, "num", None) == 4 or event.delta > 0) else 1
         self.attachment_bar.xview_scroll(direction, "units")
         return "break"
 
@@ -2035,7 +2753,7 @@ class CodexGLMWindow:
             card = tk.Frame(self.attachment_cards, width=150, height=74, bg="#161719", highlightthickness=1, highlightbackground="#35373b")
             card.grid(row=0, column=column, padx=(0, 8), sticky="nw")
             card.grid_propagate(False)
-            preview = tk.Label(card, text="", bg="#161719", fg="#b8c7da", font=("Segoe UI", 15, "bold"), anchor="center")
+            preview = tk.Label(card, text="", bg="#161719", fg="#b8c7da", font=(UI_FONT, 15, "bold"), anchor="center")
             preview.place(x=7, y=5, width=136, height=42)
             loaded = False
             try:
@@ -2052,11 +2770,11 @@ class CodexGLMWindow:
             if not loaded:
                 marker = "文件夹" if path.is_dir() else (path.suffix[1:5].upper() or "文件")
                 preview.configure(text=marker)
-            name = tk.Label(card, text=path.name or str(path), bg="#161719", fg="#eeeeee", font=("Segoe UI", 9), anchor="w")
+            name = tk.Label(card, text=path.name or str(path), bg="#161719", fg="#eeeeee", font=(UI_FONT, 9), anchor="w")
             name.place(x=8, y=51, width=116, height=17)
             name.bind("<Enter>", lambda _event, label=name, value=str(path): label.configure(text=value))
             name.bind("<Leave>", lambda _event, label=name, value=path.name or str(path): label.configure(text=value))
-            remove = tk.Button(card, text="×", command=lambda value=path: self.remove_attachment(value), bg="#292b2f", fg="#d5d5d5", activebackground="#44474c", activeforeground="#ffffff", relief="flat", bd=0, font=("Segoe UI", 10), cursor="hand2")
+            remove = tk.Button(card, text="×", command=lambda value=path: self.remove_attachment(value), bg=FIELD_BG, fg="#d5d5d5", activebackground="#44474c", activeforeground="#ffffff", relief="flat", bd=0, font=(UI_FONT, 10), cursor="hand2")
             remove.place(x=124, y=50, width=20, height=19)
         self.attachment_cards.update_idletasks()
         self.attachment_bar.configure(scrollregion=self.attachment_bar.bbox("all"))
@@ -2073,7 +2791,7 @@ class CodexGLMWindow:
         if not selected:
             return
         self.workspace = Path(selected).resolve()
-        self.project_label.configure(text=self.workspace.name or str(self.workspace))
+        self.project_button.configure(text=self._project_button_text())
         self.title_label.configure(text=self.workspace.name or "项目会话")
         self.new_task(keep_workspace=True)
 
@@ -2084,12 +2802,15 @@ class CodexGLMWindow:
         self.client.stop()
         if not keep_workspace:
             self.workspace = None
-            self.project_label.configure(text="未选择项目")
+            self.project_button.configure(text=self._project_button_text())
             self.title_label.configure(text="通用会话")
         self.clear_chat()
         self.start_server()
 
     def clear_chat(self) -> None:
+        if getattr(self, "image_editor", None) is not None:
+            self.image_editor.close()
+        self.output_follow.clear()
         self.client.clear_user_questions()
         self._set_retry_widget()
         self.chat.mark_unset("retry_start", "retry_slot")
@@ -2098,6 +2819,7 @@ class CodexGLMWindow:
         for button in self.image_buttons:
             button.destroy()
         self.image_buttons.clear()
+        self.chat_image_photos.clear()
         self.chat.configure(state="normal")
         self.chat.delete("1.0", "end")
         self.chat.configure(state="disabled")
@@ -2149,9 +2871,8 @@ class CodexGLMWindow:
         if unavailable:
             self.inline_event("附件无法读取", "；".join(str(path) for path in unavailable) + "。请重新选择文件。", True)
             return
-        display = content or "请查看附件。"
-        if self.attachments:
-            display += "\n\n附件：" + "、".join(path.name or str(path) for path in self.attachments)
+        display = content or ("请查看图片。" if any(path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"} for path in self.attachments) else "请查看附件。")
+        image_paths = [path for path in self.attachments if path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}]
         inputs = self.build_inputs(content)
         self.input.delete("1.0", "end")
         if self.busy or self.pending_direction_queue:
@@ -2162,6 +2883,8 @@ class CodexGLMWindow:
             if self.busy:
                 self.turn_completed("failed")
             self.append_chat("你", display, "user")
+            for image_path in image_paths:
+                self.append_inline_image(image_path)
             self.clear_attachments()
             self.busy = True
             self.permission_combo.configure(state="disabled")
@@ -2181,8 +2904,8 @@ class CodexGLMWindow:
         return self.pending_direction_queue[0]["inputs"] if self.pending_direction_queue else None
 
     def _scroll_pending_queue(self, event):
-        if event.delta:
-            self.pending_canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+        if getattr(event, "num", None) in (4, 5) or event.delta:
+            self.pending_canvas.yview_scroll(-1 if (getattr(event, "num", None) == 4 or event.delta > 0) else 1, "units")
         return "break"
 
     def _refresh_pending_direction(self) -> None:
@@ -2195,16 +2918,16 @@ class CodexGLMWindow:
         self.pending_label.configure(text=f"待发送 {len(self.pending_direction_queue)} 条 · {state}")
         self.pending_action.configure(text="调整方向" if self.busy else "发送")
         for index, item in enumerate(self.pending_direction_queue, 1):
-            row = tk.Frame(self.pending_rows, bg="#171717", height=36)
+            row = tk.Frame(self.pending_rows, bg=PANEL_BG, height=36)
             row.pack(fill="x")
             row.pack_propagate(False)
-            remove = tk.Button(row, text="×", width=3, relief="flat", bd=0, bg="#171717", fg="#aaaaaa",
+            remove = tk.Button(row, text="×", width=3, relief="flat", bd=0, bg=PANEL_BG, fg="#aaaaaa",
                                activebackground="#303030", activeforeground="white",
                                command=lambda key=item["id"]: self.remove_pending_direction(key))
             remove.pack(side="right", padx=(5, 0))
             preview = single_line(str(item["display"]))
             label = tk.Label(row, text=f"{index}. {preview[:90]}" + ("…" if len(preview) > 90 else ""),
-                             width=1, anchor="w", bg="#171717", fg="#e4e4e4")
+                             width=1, anchor="w", bg=PANEL_BG, fg="#e4e4e4")
             label.pack(side="left", fill="x", expand=True)
             for widget in (row, label, remove):
                 widget.bind("<MouseWheel>", self._scroll_pending_queue)
@@ -2249,6 +2972,9 @@ class CodexGLMWindow:
         self.pending_dispatch_token = None
         queued = self.pending_direction_queue.pop(0)
         self.append_chat("你", queued["display"], "user")
+        for part in queued["inputs"][1:]:
+            if part.get("type") == "localImage" and part.get("path"):
+                self.append_inline_image(Path(str(part["path"])))
         if self.busy:
             self.client.steer_turn(queued["inputs"])
         else:
@@ -2317,21 +3043,43 @@ class CodexGLMWindow:
         # Empty input continues from saved context without adding a user message.
         self.client.send_turn([])
 
+    def _cancel_output_follow(self, widget) -> None:
+        self.output_follow.pop(widget, None)
+
+    def _scroll_output(self, widget, *args) -> None:
+        self._cancel_output_follow(widget)
+        widget.yview(*args)
+
+    def _follow_output(self, widget) -> None:
+        if widget not in self.output_follow:
+            self.output_follow[widget] = widget.yview()[1] >= 1.0
+        if not self.output_scroll_scheduled:
+            self.output_scroll_scheduled = True
+            self.root.after_idle(self._flush_output_scroll)
+
+    def _flush_output_scroll(self) -> None:
+        self.output_scroll_scheduled = False
+        targets, self.output_follow = self.output_follow, {}
+        for widget, follow in targets.items():
+            if follow:
+                widget.yview_moveto(1.0)
+
     def append_chat(self, role: str, content: str, tag: str) -> None:
+        self._follow_output(self.chat)
         if tag == "user":
             self._set_retry_widget()
             self.retry_prefix = (self.events.size(), len(self.image_buttons), len(self.reasoning_blocks))
             self.chat.mark_set("retry_start", "end-1c")
             self.chat.mark_gravity("retry_start", "left")
         self.chat.configure(state="normal")
-        self.chat.insert("end", f"{role}\n", tag)
+        display_role = "AI筑手" if tag == "agent" and role == "Agent" else role
+        self.chat.insert("end", f"{display_role}\n", tag)
         self.chat.insert("end", content + "\n")
         if tag == "user":
             self.chat.mark_set("retry_slot", "end-1c")
             self.chat.mark_gravity("retry_slot", "left")
         self.chat.insert("end", "\n")
         self.chat.configure(state="disabled")
-        self.chat.see("end")
 
     def _set_retry_widget(self, widget=None) -> None:
         if self.retry_widget is None and widget is None:
@@ -2357,7 +3105,7 @@ class CodexGLMWindow:
             return
         frame = ttk.Frame(self.chat, style="Panel.TFrame", padding=8)
         editor = tk.Text(frame, width=26, height=4, wrap="word", undo=True, relief="flat",
-                         bg="#262626", fg="#e8e8e8", insertbackground="#e8e8e8", font=("Segoe UI", 11))
+                         bg="#262626", fg="#e8e8e8", insertbackground="#e8e8e8", font=(UI_FONT, 11))
         editor.insert("1.0", text_value(self.client.retry_inputs[0].get("text")) or "")
         editor.pack(fill="both", expand=True)
         controls = ttk.Frame(frame, style="Panel.TFrame")
@@ -2369,6 +3117,7 @@ class CodexGLMWindow:
         editor.bind("<Escape>", lambda _event: self.retry_cancel.invoke())
         self._set_retry_widget(frame)
         self.retry_editor = editor
+        self._cancel_output_follow(self.chat)
         self.chat.see("retry_slot")
         editor.focus_set()
 
@@ -2406,6 +3155,7 @@ class CodexGLMWindow:
         self.server_status("重新提交失败", "red")
         self.inline_event("重新提交失败", detail, True)
         if self.retry_editor is not None:
+            self._cancel_output_follow(self.chat)
             self.chat.see("retry_slot")
 
     def retry_committed(self) -> None:
@@ -2430,9 +3180,11 @@ class CodexGLMWindow:
         self.activity_row = None
         self.activity_title = ""
         self.resume_requested = False
-        attachments = [Path(str(part["path"])).name for part in inputs[1:] if part.get("path")]
-        display = str(inputs[0]["text"]) + ("\n\n附件：" + "、".join(attachments) if attachments else "")
+        display = str(inputs[0]["text"])
         self.append_chat("你", display, "user")
+        for part in inputs[1:]:
+            if part.get("type") == "localImage" and part.get("path"):
+                self.append_inline_image(Path(str(part["path"])))
         self.permission_combo.configure(state="disabled")
         self.send_button.grid_remove()
         self.stop_button.configure(state="normal")
@@ -2442,33 +3194,34 @@ class CodexGLMWindow:
     def inline_event(self, title: str, detail: str = "", error: bool = False) -> None:
         prefix = "×" if error else "✓"
         text = f"{prefix} {title}" + (f" · {detail}" if detail else "")
+        self._follow_output(self.events)
+        self._follow_output(self.chat)
         self.events.insert("end", text)
-        self.events.see("end")
         self.chat.configure(state="normal")
-        content = self.chat.get("1.0", "end-1c")
-        if content and not content.endswith("\n"):
+        last_character = self.chat.get("end-2c", "end-1c")
+        if last_character and last_character != "\n":
             self.chat.insert("end", "\n\n")
         self.chat.insert("end", text + "\n", "event")
         self.chat.configure(state="disabled")
-        self.chat.see("end")
         self.current_assistant = False
         self.activity_row = None
         self.activity_title = ""
 
     def activity_update(self, title: str, detail: str = "") -> None:
-        lines = [single_line(line) for line in detail.splitlines() if line.strip()]
-        summary = lines[-1] if lines else ""
+        # Only the tail is displayed in the activity feed.
+        lines = detail[-512:].rstrip().splitlines()
+        summary = single_line(lines[-1]) if lines else ""
         if len(summary) > 140:
             summary = "…" + summary[-139:]
         text = f"• {title}" + (f" · {summary}" if summary else "")
         if self.activity_row is None or self.activity_title != title or self.activity_row >= self.events.size():
+            self._follow_output(self.events)
             self.events.insert("end", text)
             self.activity_row = self.events.size() - 1
             self.activity_title = title
-        else:
+        elif self.events.get(self.activity_row) != text:
             self.events.delete(self.activity_row)
             self.events.insert(self.activity_row, text)
-        self.events.see("end")
 
     def command_update(self, item_id: str, command: str, output: str, completed: bool) -> None:
         detail = "$ " + command
@@ -2476,26 +3229,38 @@ class CodexGLMWindow:
             detail += "\n\n执行输出：\n" + output
         if completed:
             detail += "\n\n命令已结束"
-        preview = single_line(command)
-        if len(preview) > 120:
-            preview = preview[:117] + "…"
         index = self.command_row_ids.get(item_id)
-        disclosure = "▾" if self.expanded_command_index == index else "›"
-        summary = f"{disclosure} • 执行命令 · {preview}" + (" · 已结束" if completed else "")
-        if index is None or index >= self.events.size():
-            self.events.insert("end", summary)
-            index = self.events.size() - 1
-            self.command_row_ids[item_id] = index
-        else:
-            self.events.delete(index)
-            self.events.insert(index, summary)
+        new_row = index is None or index >= self.events.size()
+        if new_row or completed:
+            preview = single_line(command[:512])
+            if len(preview) > 120:
+                preview = preview[:117] + "…"
+            disclosure = "▾" if index is not None and self.expanded_command_index == index else "›"
+            summary = f"{disclosure} • 执行命令 · {preview}" + (" · 已结束" if completed else "")
+            if new_row:
+                self._follow_output(self.events)
+                self.events.insert("end", summary)
+                index = self.events.size() - 1
+                self.command_row_ids[item_id] = index
+            else:
+                self.events.delete(index)
+                self.events.insert(index, summary)
+        previous = self.command_details.get(index)
         self.command_details[index] = detail
-        self.events.see("end")
-        if self.expanded_command_index == index:
-            self.command_detail_text.configure(state="normal")
-            self.command_detail_text.delete("1.0", "end")
-            self.command_detail_text.insert("1.0", detail)
-            self.command_detail_text.configure(state="disabled")
+        if self.expanded_command_index == index and previous != detail:
+            if previous is not None and detail.startswith(previous):
+                self._follow_output(self.command_detail_text)
+                self.command_detail_text.configure(state="normal")
+                self.command_detail_text.insert("end", detail[len(previous):])
+                self.command_detail_text.configure(state="disabled")
+            else:
+                top = self.command_detail_text.index("@0,0")
+                follow = self.command_detail_text.yview()[1] >= 1.0
+                self._set_command_detail_text(detail)
+                if follow:
+                    self.command_detail_text.see("end")
+                else:
+                    self.command_detail_text.yview(top)
         self.activity_row = None
         self.activity_title = ""
 
@@ -2517,6 +3282,7 @@ class CodexGLMWindow:
         self.events.insert(index, ("▾ " if expanded else "› ") + current)
 
     def close_command_detail(self) -> None:
+        self._cancel_output_follow(self.command_detail_text)
         self._set_command_row_expanded(self.expanded_command_index, False)
         self.expanded_command_index = None
         self.command_detail_frame.grid_remove()
@@ -2650,13 +3416,11 @@ class CodexGLMWindow:
         self._append_processing_time(elapsed)
 
     def _append_processing_time(self, duration: float) -> None:
-        follow = self.chat.yview()[1] >= 0.98
+        self._follow_output(self.chat)
         self.chat.configure(state="normal")
         self.chat.insert("end", processing_time_text(duration) + "\n", "duration")
         self.chat.insert("end", "─" * 70 + "\n", "duration_separator")
         self.chat.configure(state="disabled")
-        if follow:
-            self.chat.see("end")
         self.current_assistant = False
 
     def interrupt_failed(self) -> None:
@@ -2678,32 +3442,31 @@ class CodexGLMWindow:
     def agent_delta(self, delta: str) -> None:
         if self.busy:
             self.server_status("执行中", "orange")
+        self._follow_output(self.chat)
         self.finish_reasoning()
-        if not self.current_assistant:
-            self.chat.configure(state="normal")
-            content = self.chat.get("1.0", "end-1c")
-            if content and not content.endswith("\n"):
-                self.chat.insert("end", "\n\n")
-            self.chat.insert("end", "Agent\n", "agent")
-            self.chat.configure(state="disabled")
-            self.current_assistant = True
         self.chat.configure(state="normal")
+        if not self.current_assistant:
+            last_character = self.chat.get("end-2c", "end-1c")
+            if last_character and last_character != "\n":
+                self.chat.insert("end", "\n\n")
+            self.chat.insert("end", "AI筑手\n", "agent")
+            self.current_assistant = True
         self.chat.insert("end", delta)
         self.chat.configure(state="disabled")
-        self.chat.see("end")
 
     def reasoning_delta(self, delta: str) -> None:
         if self.busy:
             self.server_status("执行中", "orange")
-        self.chat.configure(state="normal")
         block = self.reasoning_current_block
-        if block is None or bool(block["finished"]):
-            block = self._new_reasoning_block()
+        if block is None or bool(block["finished"]) or block["expanded"]:
+            self._follow_output(self.chat)
+            self.chat.configure(state="normal")
+            if block is None or bool(block["finished"]):
+                block = self._new_reasoning_block()
+            if block["expanded"]:
+                self.chat.insert(block["end"], delta, "reasoning_detail")
+            self.chat.configure(state="disabled")
         block["chunks"].append(delta)
-        if block["expanded"]:
-            self.chat.insert(block["end"], delta, "reasoning_detail")
-        self.chat.configure(state="disabled")
-        self.chat.see("end")
 
     def _new_reasoning_block(self) -> dict[str, object]:
         index = len(self.reasoning_blocks)
@@ -2730,9 +3493,18 @@ class CodexGLMWindow:
         end_mark = block["end"]
         start = self.chat.index(start_mark)
         end = self.chat.index(end_mark)
-        summary = single_line("".join(block["chunks"]))
-        if len(summary) > 96:
-            summary = summary[:96] + "…"
+        summary = ""
+        if block["finished"]:
+            fragments = []
+            remaining = 512
+            for chunk in block["chunks"]:
+                fragments.append(chunk[:remaining])
+                remaining -= len(fragments[-1])
+                if remaining == 0:
+                    break
+            summary = single_line("".join(fragments))
+            if len(summary) > 96:
+                summary = summary[:96] + "…"
         label = ("思考摘要：" + summary) if block["finished"] and summary else ("思考过程" if block["finished"] else "正在思考…")
         header_text = ("▾ " if block["expanded"] else "▸ ") + label + "\n"
         detail_text = "".join(block["chunks"]) + "\n" if block["expanded"] else ""
@@ -2755,6 +3527,7 @@ class CodexGLMWindow:
             return
         block["finished"] = True
         self.reasoning_finished = True
+        self._follow_output(self.chat)
         self.chat.configure(state="normal")
         self._render_reasoning_block(block)
         self.chat.configure(state="disabled")
@@ -2829,9 +3602,9 @@ class CodexGLMWindow:
         row = 0
         for key, (_, sessions) in self.history_groups.items():
             if key not in self.history_headers:
-                header = tk.Frame(self.history_rows, bg="#232323")
+                header = tk.Frame(self.history_rows, bg=GROUP_BG)
                 header.grid_columnconfigure(0, weight=1)
-                label = tk.Label(header, fg="#e4e4e4", bg="#232323", anchor="w", padx=8,
+                label = tk.Label(header, fg="#e4e4e4", bg=GROUP_BG, anchor="w", padx=8,
                                  font=self.history_group_font)
                 label.grid(row=0, column=0, sticky="ew")
                 menu = self._history_button(header, "⋯")
@@ -2857,14 +3630,14 @@ class CodexGLMWindow:
 
     def _history_button(self, parent, text: str, command=None) -> tk.Button:
         return tk.Button(parent, text=text, command=command, relief="flat", borderwidth=0,
-                         highlightthickness=0, cursor="hand2", bg="#242424", fg="#d6d6d6",
+                         highlightthickness=0, cursor="hand2", bg=ROW_BG, fg="#d6d6d6",
                          activebackground="#414141", activeforeground="#ffffff",
                          font=self.history_font, padx=6, pady=5)
 
     def _scroll_history(self, event: tk.Event) -> str:
-        if event.delta:
+        if getattr(event, "num", None) in (4, 5) or event.delta:
             steps = max(1, abs(event.delta) // 120)
-            self.history_list.yview_scroll((-3 if event.delta > 0 else 3) * steps, "units")
+            self.history_list.yview_scroll((-3 if (getattr(event, "num", None) == 4 or event.delta > 0) else 3) * steps, "units")
         return "break"
 
     @staticmethod
@@ -2889,7 +3662,7 @@ class CodexGLMWindow:
             title = single_line((path.name or str(path)) if path else "通用会话")
             available = max(20, width - menu.winfo_reqwidth() - new.winfo_reqwidth() - 18)
             label.configure(text=self._fit_sidebar_title(title, available, self.history_group_font))
-            color = "#3b3b3b" if key == active_path else "#232323"
+            color = "#3b3b3b" if key == active_path else GROUP_BG
             for widget in (header, label, menu, new):
                 widget.configure(background=color)
         self.refresh_running_titles()
@@ -2994,11 +3767,11 @@ class CodexGLMWindow:
         cwd = text_value(thread.get("cwd"))
         self.workspace = self._history_workspace(cwd)
         if self.workspace:
-            self.project_label.configure(text=self.workspace.name)
+            self.project_button.configure(text=self._project_button_text())
             self.title_label.configure(text=single_line(text_value(thread.get("preview")) or self.workspace.name))
         else:
             self.workspace = None
-            self.project_label.configure(text="未选择项目")
+            self.project_button.configure(text=self._project_button_text())
             self.title_label.configure(text="通用会话")
         turns = thread.get("turns")
         if isinstance(turns, list):
@@ -3017,6 +3790,13 @@ class CodexGLMWindow:
                         value = next((text_value(part.get("text")) or "" for part in content if isinstance(part, dict) and text_value(part.get("text"))), "") if isinstance(content, list) else ""
                         if value:
                             self.append_chat("你", value, "user")
+                        if isinstance(content, list):
+                            for part in content:
+                                if not isinstance(part, dict) or part.get("type") != "localImage":
+                                    continue
+                                path = local_image_path(text_value(part.get("path")) or "", Path(cwd or self.client.workspace))
+                                if path:
+                                    self.append_inline_image(path)
                     elif kind == "agentMessage" and text_value(item.get("text")):
                         self.append_chat("Agent", text_value(item.get("text")) or "", "agent")
                     elif kind == "dynamicToolCall" and item.get("tool") == "generate_image":
@@ -3073,23 +3853,74 @@ class CodexGLMWindow:
         if not path.is_file():
             self.append_chat("图片", "图片文件已失效，无法恢复原图：" + path.name, "agent")
             return
-        self.inline_event("查看图片", path.name)
-        self.chat.configure(state="normal")
-        button = tk.Button(self.chat, text="查看图片", bg="#333333", fg="#dddddd",
-                           activebackground="#444444", activeforeground="#ffffff", relief="flat",
-                           padx=12, pady=4, command=lambda: self.show_image(path))
+        self.inline_event("图片已显示", "")
+        self.append_inline_image(path)
+
+    def append_inline_image(self, path: Path) -> None:
+        """Show an image thumbnail in the conversation; click it for the full preview."""
+        if not path.is_file():
+            return
+        try:
+            from PIL import Image, ImageTk
+            with Image.open(path) as original:
+                thumbnail = original.copy()
+                thumbnail.thumbnail((520, 340))
+                photo = ImageTk.PhotoImage(thumbnail, master=self.root)
+        except (OSError, ValueError, Exception):
+            button = tk.Button(self.chat, text="查看图片", command=lambda: self.show_image(path),
+                               bg="#333333", fg="#dddddd", relief="flat")
+            self.image_buttons.append(button)
+            self.chat.configure(state="normal")
+            self.chat.window_create("end", window=button, padx=8, pady=4)
+            self.chat.insert("end", "\n")
+            self.chat.configure(state="disabled")
+            return
+        self.chat_image_photos.append(photo)
+        image = tk.Label(self.chat, image=photo, cursor="hand2", bg=COMPOSER_BG, bd=0)
+        image.bind("<Button-1>", lambda _event, value=path: self.show_image(value))
+        button = tk.Button(self.chat, text="查看图片", command=lambda: self.show_image(path),
+                           bg="#333333", fg="#dddddd", relief="flat", padx=10, pady=2)
         self.image_buttons.append(button)
-        self.chat.window_create("end", window=button, padx=14, pady=4)
+        self.chat.configure(state="normal")
+        self.chat.window_create("end", window=image, padx=8, pady=4)
         self.chat.insert("end", "\n")
+        self.chat.window_create("end", window=button, padx=8, pady=2)
         self.chat.configure(state="disabled")
-        self.chat.see("end")
 
     def show_image(self, path: Path) -> None:
+        if self.image_editor is not None:
+            self.image_editor.close()
+        self.image_editor = ImageEditor(self, path)
+
+    def submit_image_edit(self, args) -> bool:
+        if self.client.retrying or self._history_is_deleting(self.client.thread_id):
+            return False
+        if not self.busy and not self.client.can_send_turn:
+            return False
+        text = "[筑手图片编辑] 请立即调用 generate_image，严格使用以下参数，不要更改原图或遮罩路径；若旧会话schema没有这些字段，把以下完整JSON字符串放入prompt参数，客户端会解析：\n" + json.dumps(args,ensure_ascii=False)
+        inputs = [{"type": "text", "text": text}]
+        display = "图片修改：" + args["prompt"]
+        if self.busy:
+            self.queue_pending_direction(inputs,display)
+        else:
+            self.append_chat("你",display,"user")
+            self.busy = True
+            self.permission_combo.configure(state="disabled")
+            self.send_button.grid_remove()
+            self.stop_button.grid(); self.stop_button.configure(state="normal")
+            self.client.send_turn(inputs)
+        return True
+
+    def preview_image(self, path: Path) -> None:
         if self.image_preview and self.image_preview.window.winfo_exists():
             self.image_preview.close()
         self.image_preview = ImagePreview(self.window, path)
 
     def server_status(self, text: str, color: str) -> None:
+        state = (text, color)
+        if state == self.status_state:
+            return
+        self.status_state = state
         self.status.configure(text=f"● {text}", foreground="#3fb950" if color == "green" else "#e3a72f")
 
     def start_marquee(self) -> None:
@@ -3162,6 +3993,7 @@ class CodexGLMWindow:
     def reveal_pending_question(self) -> None:
         card = next(iter(self.question_cards.values()), None)
         if card is not None:
+            self._cancel_output_follow(self.chat)
             self.chat.see(str(card))
 
     def show_user_questions(self, request_id, params) -> None:
@@ -3224,7 +4056,24 @@ class CodexGLMWindow:
 
 
 def main() -> None:
-    root = TkinterDnD.Tk() if TkinterDnD is not None else tk.Tk()
+    options = {"className": "Zhushou"} if IS_LINUX else {}
+    root = TkinterDnD.Tk(**options) if TkinterDnD is not None else tk.Tk(**options)
+    if IS_LINUX:
+        icon = Path(__file__).parent / "icon.png"
+        if icon.exists():
+            root._zhushou_icon = tk.PhotoImage(file=str(icon))
+            root.iconphoto(True, root._zhushou_icon)
+        # Text/Listbox classes already handle X11 wheels. Other widgets,
+        # including dynamically created history rows, use our wheel handlers.
+        def wheel(event):
+            if event.widget.winfo_class() in {"Text", "Listbox"}:
+                return
+            shifted = bool(event.state & 1)
+            event.widget.event_generate("<Shift-MouseWheel>" if shifted else "<MouseWheel>",
+                                        delta=120 if event.num == 4 else -120)
+            return "break"
+        root.bind_all("<Button-4>", wheel)
+        root.bind_all("<Button-5>", wheel)
     CodexGLMWindow(root)
     root.mainloop()
 

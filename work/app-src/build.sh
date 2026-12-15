@@ -32,8 +32,8 @@ APP_BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$SCRIPT_DIR/Inf
 DMG="$OUTPUT_DIR/筑手-macOS-${MAC_ARCH}-v${APP_VERSION}-build${APP_BUILD}.dmg"
 mkdir -p "$BUILD_DIR" "$OUTPUT_DIR"
 
-if ! lipo -verify_arch "$MAC_ARCH" "$SERVER_SOURCE" >/dev/null 2>&1 \
-  || ! lipo -verify_arch "$MAC_ARCH" "$CODE_MODE_SOURCE" >/dev/null 2>&1; then
+if ! lipo "$SERVER_SOURCE" -verify_arch "$MAC_ARCH" >/dev/null 2>&1 \
+  || ! lipo "$CODE_MODE_SOURCE" -verify_arch "$MAC_ARCH" >/dev/null 2>&1; then
   if [[ ! -f "$CODEX_PACKAGE_ARCHIVE" ]]; then
     npm pack "@openai/codex@0.154.0-${CODEX_PACKAGE_ARCH}" --pack-destination "$BUILD_DIR" >/dev/null
   fi
@@ -52,6 +52,8 @@ if [[ ! -x "$CODE_MODE_SOURCE" ]]; then
   print -u2 "Missing code-mode host binary: $CODE_MODE_SOURCE"
   exit 1
 fi
+lipo "$SERVER_SOURCE" -verify_arch "$MAC_ARCH"
+lipo "$CODE_MODE_SOURCE" -verify_arch "$MAC_ARCH"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -61,6 +63,7 @@ swiftc -O -target "${MAC_ARCH}-apple-macosx14.0" \
   "$SCRIPT_DIR/main.swift" \
   -o "$APP/Contents/MacOS/CodexGLM"
 
+cp "$ROOT_DIR/work/windows-app/conversation-background.jpg" "$APP/Contents/Resources/"
 cp "$SCRIPT_DIR/Info.plist" "$APP/Contents/Info.plist"
 install -m 755 "$SERVER_SOURCE" "$APP/Contents/Resources/codex-app-server"
 install -m 755 "$CODE_MODE_SOURCE" "$APP/Contents/Resources/codex-code-mode-host"

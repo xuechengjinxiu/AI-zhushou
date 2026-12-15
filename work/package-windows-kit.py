@@ -13,11 +13,11 @@ OUTPUT = ROOT / "outputs"
 RUNTIME_NAME = "openai-codex-0.154.0-win32-x64.tgz"
 FILES = (
     "codex_glm_windows.py", "windows_launcher.py", "ui_checks.py",
-    "CodexGLM.spec", "build-windows.ps1", "build-windows.cmd",
-    "README-Windows.md", "README-USER.txt", "LICENSE-CODEX.txt", ".gitignore",
+    "conversation-background.jpg", "CodexGLM.spec", "build-windows.ps1", "build-windows.cmd",
+    "README-Windows.md", "README-UI开发.md", "README-USER.txt", "LICENSE-CODEX.txt", ".gitignore",
     "tests/test_packaging.py", "tests/test_processing_time.py",
     "tests/test_questions.py", "tests/test_ui.py",
-    "tests/test_history_lifecycle.py",
+    "tests/test_history_lifecycle.py", "tests/test_images.py",
 )
 
 
@@ -40,12 +40,13 @@ def main():
 
 这是源码构建包，里面还没有可直接运行的 Windows EXE。
 包内包含 Windows 客户端源码、构建脚本和完整测试；Windows EXE 验证需要在 Windows 完成。
+二次开发先看 work\\windows-app\\README-UI开发.md。
 
 在一台 Windows 10/11 x64 电脑上：
 1. 安装 Python.org 的 Python 3.11、3.12 或 3.13（64 位，保留 Tcl/Tk）。
 2. 完整解压本包，然后双击根目录 build-windows.cmd。
 3. 包内已经附带固定版本的官方 Windows Codex 运行组件并校验 SHA-256，
-   不再从 GitHub 下载。脚本仍会从 Python 包源安装 PyInstaller 和 Pillow，然后打包并启动 EXE 自检。
+   不再从 GitHub 下载。脚本仍会从 Python 包源安装 PyInstaller、Pillow 和 tkinterdnd2，然后打包并启动 EXE 自检。
 4. 成功后，将以下运行包发给同事：
    work\\windows-app\\outputs\\Zhushou-Windows-x64-v{version}-build{build}.zip
    同事完整解压，双击 筑手.exe；无需另外安装 Python 或 Codex CLI。

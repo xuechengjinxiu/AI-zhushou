@@ -98,7 +98,7 @@ class PackagingRegressionTests(unittest.TestCase):
         self.assertIn('"sandbox": "danger-full-access"', app)
         self.assertIn('"decision": "approved"', app)
 
-    def test_configurable_api_origin_is_used_for_agent_and_images(self) -> None:
+    def test_configurable_agent_origin_and_independent_image_provider(self) -> None:
         import sys
         sys.path.insert(0, str(ROOT))
         from codex_glm_windows import normalize_api_origin
@@ -109,7 +109,7 @@ class PackagingRegressionTests(unittest.TestCase):
         app = (ROOT / "codex_glm_windows.py").read_text(encoding="utf-8")
         self.assertIn("def normalize_api_origin", app)
         self.assertIn('base_url = "{self.ui.api_origin}/v1"', app)
-        self.assertIn('self.endpoint = f"{api_origin}/v1/images/generations"', app)
+        self.assertIn('self.origin = DEFAULT_API_ORIGIN', app)
         self.assertIn('self.api_origin_settings_path', app)
 
     def test_code_mode_host_is_bundled_and_enabled(self) -> None:
@@ -124,8 +124,9 @@ class PackagingRegressionTests(unittest.TestCase):
         self.assertIn("code_mode_executable", launcher)
         self.assertIn('[str(code_mode_host), "--help"]', launcher)
         self.assertIn('remote_compaction_v2 = false', app)
-        self.assertIn('model_context_window = 128000', app)
-        self.assertIn('model_auto_compact_token_limit = 112000', app)
+        self.assertIn('model_context_window = {context_window}', app)
+        self.assertIn('model_auto_compact_token_limit = {compact_limit}', app)
+        self.assertIn('load_context_window_settings(home, self.ui.selected_model)', app)
         self.assertIn('stream_idle_timeout_ms = 180000', app)
         self.assertNotIn('"thread/compact/start"', app)
         self.assertIn('item_type == "contextCompaction"', app)

@@ -4,6 +4,7 @@
 /work/*
 !/work/app-src/
 !/work/windows-app/
+!/work/linux-app/
 !/work/package-windows-kit.py
 !/work/LICENSE-CODEX
 !/work/CODEX-BINARY-SOURCE.txt

@@ -1,6 +1,14 @@
-# 筑手 Windows v0.6.0 · build56
+当前发布：v0.7.0 · build66。内置生图skill及右侧图片编辑功能的使用说明见 README-USER.txt；共享代码也用于Ubuntu。
+
+# 筑手 Windows v0.6.0 · build61
+
+build61 调整侧栏折叠按钮位置、工作区选择入口和助手显示名称，并移除 App Server 状态行。
+
+build58 为长任务的事件处理加上时间预算，减少聊天和命令详情的重复绘制。聊天与执行记录只在视图位于底部时自动跟随新输出。
 
 build56 修复连续提问时的回复流程。顶部「待回答」显示剩余卡片数量，点击会跳到下一张。
+
+build57 支持从 `%APPDATA%\CodexGLM\context-settings.json` 动态读取上下文窗口与自动压缩阈值。每次启动 App Server 会重新读取；修改后重启会话生效。若在 `model_context_limits` 中为模型声明上下文上限，启动时也会校验配置值不超过该模型的上限。
 
 build55 按项目文件夹汇总历史会话，可从组标题新建同文件夹会话或删除整组历史。推理程度新增「极高」。
 
@@ -36,7 +44,7 @@ cd work\windows-app
 
 - `dist\筑手\筑手.exe` 是可运行目录版；
 - `outputs\Zhushou-Windows-x64.zip` 是可发给同事的压缩包。
-- `outputs\Zhushou-Windows-x64-v0.6.0-build56.zip` 是同一份带版本号的运行包，旁边有 SHA-256 校验文件。
+- `outputs\Zhushou-Windows-x64-v0.6.0-build61.zip` 是同一份带版本号的运行包，旁边有 SHA-256 校验文件。
 
 构建脚本会在压缩前把程序复制到一个临时目录，并真实启动打包后的 EXE 做离线自检。自检覆盖 `_ctypes/libffi`、SSL、Windows DPAPI、Tk 界面、停止/调整方向状态切换、输入滚动、附件布局、侧边栏省略、图片预览与 Esc 关闭，以及内置 App Server 和 Code Mode Host。任一检查失败时脚本会直接失败，不会生成新的可分发 ZIP。构建同时兼容 Python.org 和把运行库放在 `Library\bin` 的 Conda 类 Python 布局；是否可用以 EXE 的实际自检结果为准，不依赖某个固定 DLL 文件名。
 

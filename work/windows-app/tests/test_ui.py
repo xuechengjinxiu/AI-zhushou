@@ -83,6 +83,32 @@ class AgentProgressTests(unittest.TestCase):
         self.assertEqual(len(merged), 2)
         self.assertEqual(merged[0]["params"]["delta"], "".join(str(index) for index in range(250)))
 
+    def test_stream_merging_preserves_aliases_and_non_delta_events(self):
+        method = "item/commandExecution/outputDelta"
+        first = {"method": method, "params": {"itemId": "cmd", "output": "first "}}
+        second = {"method": method, "params": {"itemId": "cmd", "delta": "second"}}
+        patch = {"method": "item/fileChange/patchUpdated", "params": {"changes": [{"path": "file"}]}}
+        messages = self.client._merge_stream_messages([first, second, patch, patch, second])
+        self.assertEqual(messages[0]["params"]["delta"], "first second")
+        self.assertEqual([m["method"] for m in messages], [method, patch["method"], patch["method"], method])
+        self.assertNotIn("delta", first["params"])
+
+    def test_event_dispatch_yields_and_delivers_completion_before_disconnect(self):
+        self.client.process = object()
+        first = {"method": "item/started"}
+        completion = {"method": "turn/completed"}
+        for message in (first, completion, None):
+            self.client.incoming.put((self.client.process, message))
+        trace = []
+        self.client._handle = trace.append
+        self.client._process_exited = lambda: trace.append("disconnect")
+        with patch.object(app.time, "perf_counter", side_effect=[0, app.UI_DRAIN_BUDGET_SECONDS + 0.001]):
+            self.client._drain_incoming()
+        self.assertEqual(trace, [first])
+        self.ui.root.after.assert_called_with(app.UI_BACKLOG_DELAY_MS, self.client._drain_incoming)
+        self.client._drain_incoming()
+        self.assertEqual(trace, [first, completion, "disconnect"])
+
 
 class PendingQueueTests(unittest.TestCase):
     def setUp(self):

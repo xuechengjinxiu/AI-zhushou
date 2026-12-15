@@ -72,7 +72,7 @@ analysis = Analysis(
         (str(ripgrep), "codex-path"),
         *[(str(path), ".") for path in runtime_files],
     ],
-    datas=[(str(package_manifest), "."), *tkdnd_data],
+    datas=[(str(root / "conversation-background.jpg"), "."), (str(package_manifest), "."), *tkdnd_data],
     hiddenimports=["_ctypes", "ctypes.wintypes", "_tkinter", "_ssl", "_hashlib", "PIL.ImageGrab", "PIL.ImageTk", "tkinterdnd2"],
     hookspath=[],
     runtime_hooks=[],

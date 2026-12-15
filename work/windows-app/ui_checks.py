@@ -61,6 +61,24 @@ def run_ui_checks(window) -> None:
                     assert control.winfo_rooty() >= bottom
                     assert control.winfo_rootx() + control.winfo_width() <= root.winfo_rootx() + root.winfo_width()
                 assert window.permission_combo.winfo_rootx() + window.permission_combo.winfo_width() <= window.model_combo.winfo_rootx()
+                assert window.project_button.winfo_rooty() < window.composer_shell.winfo_rooty()
+                assert window.brand_label.cget("text") == "AI筑手"
+                assert window.sidebar_toggle.winfo_exists()
+                window.toggle_sidebar()
+                pump_events()
+                assert window.sidebar_collapsed and window.collapsed_sidebar_toggle.winfo_ismapped()
+                window.toggle_sidebar()
+                pump_events()
+                assert not window.sidebar_collapsed and not window.collapsed_sidebar_toggle.winfo_ismapped()
+                assert "推理" not in window.model_combo.cget("text")
+                root.lift()
+                root.focus_force()
+                pump_events()
+                window.show_model_selector()
+                pump_events()
+                assert window.selector_popup is not None and window.selector_popup.winfo_exists()
+                assert window.selector_popup.winfo_reqheight() > 250
+                window._close_model_selector()
                 if files:
                     assert window.attachment_bar.winfo_rooty() + window.attachment_bar.winfo_height() <= window.input.winfo_rooty()
                     assert len(window.attachment_cards.winfo_children()) == len(files)
@@ -125,6 +143,27 @@ def run_ui_checks(window) -> None:
         assert window.history_list.yview()[1] > 0.99
         assert window.events.yview()[1] > 0.99
 
+        # New output follows the tail only while the reader is there.
+        window.chat.yview_moveto(0.4)
+        window.events.yview_moveto(0.4)
+        pump_events()
+        read_line = window.chat.index("@0,0")
+        read_event = window.events.nearest(0)
+        for index in range(20):
+            window.inline_event("任务进行中", f"输出 {index}")
+            window.agent_delta(f"新回复 {index}\n")
+        pump_events()
+        assert window.chat.index("@0,0") == read_line
+        assert window.events.nearest(0) == read_event
+        window.chat.yview_moveto(1)
+        window.events.yview_moveto(1)
+        pump_events()
+        for index in range(20):
+            window.inline_event("最新输出", str(index))
+        pump_events()
+        assert window.chat.yview()[1] > 0.99
+        assert window.events.yview()[1] > 0.99
+
         pane_width = window.panes.winfo_width()
         left_sash = window.panes.sash_coord(0)[0]
         window.panes.sash_place(0, left_sash + 28, 0)
@@ -166,7 +205,7 @@ def run_ui_checks(window) -> None:
         window.chat.configure(state="disabled")
         window.current_assistant = False
         window.agent_delta("后一段回答")
-        assert window.chat.get("1.0", "end-1c") == "前一段回答\n\nAgent\n后一段回答"
+        assert window.chat.get("1.0", "end-1c") == "前一段回答\n\nAI筑手\n后一段回答"
         window.inline_event("执行状态")
         assert "后一段回答\n\n✓ 执行状态\n" in window.chat.get("1.0", "end-1c")
 
@@ -222,18 +261,34 @@ def run_ui_checks(window) -> None:
         assert len(window.image_buttons) == 1
         window.image_buttons[-1].invoke()
         pump_events()
+        editor = window.image_editor
+        editor.render()
+        assert editor.image is not None and editor.photo is not None
+        assert str(editor.frame) in tuple(map(str,window.panes.panes()))
+        assert str(window.inspector_panel) not in tuple(map(str,window.panes.panes()))
+        for tool in ("框选", "涂抹", "画笔"):
+            editor.tool.set(tool)
+            x, y, w, h = editor.rect
+            editor.begin(SimpleNamespace(x=x+w*0.2,y=y+h*0.25))
+            editor.end(SimpleNamespace(x=x+w*0.4,y=y+h*0.5))
+        editor.prompt.insert("1.0", "把选中区域改成红色")
+        args = editor.export()
+        with Image.open(args["image_paths"][0]) as base, Image.open(args["mask_path"]) as mask:
+            assert base.size == mask.size
+            assert set(mask.getdata()) == {0,255}
+            assert mask.getpixel((round(mask.width*0.3),round(mask.height*0.35))) == 255
+            assert mask.getpixel((0,0)) == 0
+        assert len(args["image_paths"]) == 2
+        editor.undo(); assert len(editor.marks) == 2
+        editor.clear(); assert not editor.marks
+        window.preview_image(editor.path)
+        pump_events()
         preview = window.image_preview
         preview.render()
         assert preview.image is not None and preview.photo is not None
-        if sys.platform == "win32":
-            assert bool(preview.window.attributes("-fullscreen"))
-        else:
-            assert preview.window.bind("<Escape>")
-        preview.window.focus_force()
-        pump_events()
-        preview.window.event_generate("<Escape>")
-        pump_events()
-        assert not preview.window.winfo_exists()
+        preview.close()
+        editor.close()
+        assert str(window.inspector_panel) in tuple(map(str,window.panes.panes()))
         window.resume_thread({"cwd": str(directory), "turns": [{"items": [
             {"type": "imageView", "path": image.name},
             {"type": "imageView", "path": "https://example.com/image.png"},
@@ -241,13 +296,13 @@ def run_ui_checks(window) -> None:
         assert len(window.image_buttons) == 1
         window.image_buttons[0].invoke()
         pump_events()
-        assert window.image_preview.image is not None
-        window.image_preview.close()
+        assert window.image_editor.image is not None
+        window.image_editor.close()
         window.show_image(directory / "不存在.png")
         pump_events()
-        assert window.image_preview.image is None
-        assert "无法读取" in window.image_preview.label.cget("text")
-        window.image_preview.close()
+        assert window.image_editor.image is None
+        assert "无法读取" in window.image_editor.status.cget("text")
+        window.image_editor.close()
         window.clear_chat()
         assert not window.image_buttons
         window.input.delete("1.0", "end")
@@ -346,7 +401,8 @@ def run_history_group_check(window, directory: Path) -> None:
             client._handle({"id": deletes[0]["id"], "result": {}})
             completed.assert_called_once_with({"group-a-2": "模拟删除失败", "group-a-1": None})
         assert not window.deleting_history_ids
-        assert "极高" in window.reasoning_combo.cget("values")
+        from codex_glm_windows import REASONING_OPTIONS
+        assert "极高" in [label for _, label in REASONING_OPTIONS]
         with patch.object(client, "model_progress"), patch.object(window, "turn_started"):
             client.thread_id = "group-reasoning-test"
             window.reasoning_var.set("极高")

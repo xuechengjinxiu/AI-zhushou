@@ -7,6 +7,7 @@ private final class Recorder: AppServerClientDelegate {
     var events: [String] = []
     var text = ""
     var streamEvents: [String] = []
+    var commandEvents: [(String, Bool)] = []
     var requests: [(String, JSON)] = []
     func appServerDidStart() {}
     func appServerDidStop(_ reason: String) {}
@@ -17,13 +18,16 @@ private final class Recorder: AppServerClientDelegate {
     func appServerDidBeginTurn() {}
     func appServerDidCompleteTurn(_ status: String) { completions.append(status) }
     func appServerDidUpdateConnection(_ message: String) { connections.append(message) }
+    func appServerDidStartAgentMessage() { streamEvents.append("agent-start") }
     func appServerDidReceiveAgentDelta(_ delta: String) {
         text += delta
         streamEvents.append("agent:\(delta)")
     }
     func appServerDidReceiveReasoningSummary(_ delta: String) { streamEvents.append("reasoning:\(delta)") }
     func appServerDidReceiveActivity(_ title: String, detail: String?, isError: Bool) { events.append(title) }
-    func appServerDidUpdateCommand(itemID: String, command: String, output: String, completed: Bool) {}
+    func appServerDidUpdateCommand(itemID: String, command: String, output: String, completed: Bool) {
+        commandEvents.append((output, completed))
+    }
     func appServerDidGenerateImage(_ url: URL) {}
     func appServerDidReceiveServerRequest(id: Any, method: String, params: JSON) { requests.append((method, params)) }
 }
@@ -36,6 +40,7 @@ private func failure(_ retry: Bool, turn: String = "turn-a", thread: String = "t
 }
 
 func runConnectionTests() {
+    if ProcessInfo.processInfo.environment["ZHUSHOU_IMAGE_LIVE_TEST"] != nil { runImageGenerationLiveTests(); return }
     var passed = 0
     func check(_ name: String, _ body: (AppServerClient, Recorder) -> Void) {
         let client = AppServerClient()
@@ -51,6 +56,27 @@ func runConnectionTests() {
         .appendingPathComponent("筑水配置测试-\(UUID().uuidString)", isDirectory: true)
     defer { try? FileManager.default.removeItem(at: settingsDirectory) }
     let settingsStore = LocalAPISettingsStore(directory: settingsDirectory)
+    let contextStore = ContextWindowSettingsStore(directory: settingsDirectory)
+    let defaultContext = try! contextStore.read(for: "glm-5.3-flash")
+    precondition(defaultContext == .defaults)
+    let contextPath = settingsDirectory.appendingPathComponent("context-settings.json")
+    try! Data(#"{"model_context_window":65536,"model_auto_compact_token_limit":60000}"#.utf8)
+        .write(to: contextPath, options: .atomic)
+    let customContext = try! contextStore.read(for: "gpt-6.1-sol")
+    precondition(customContext.modelContextWindow == 65536 && customContext.modelAutoCompactTokenLimit == 60000)
+    try! Data(#"{"model_context_window":65536,"model_auto_compact_token_limit":65536}"#.utf8)
+        .write(to: contextPath, options: .atomic)
+    do {
+        _ = try contextStore.read(for: "gpt-6.1-sol")
+        preconditionFailure("invalid compact threshold must be rejected")
+    } catch { }
+    try! Data(#"{"model_context_window":65536,"model_auto_compact_token_limit":60000,"model_context_limits":{"gpt-6.1-sol":32768}}"#.utf8)
+        .write(to: contextPath, options: .atomic)
+    do {
+        _ = try contextStore.read(for: "gpt-6.1-sol")
+        preconditionFailure("model-specific context limit must be enforced")
+    } catch { }
+    print("PASS dynamic per-user context configuration, validation and model-specific limits")
     precondition(settingsStore.save(apiOrigin: "https://toapis.cn", apiKey: "local-test-key"))
     precondition(settingsStore.read()?.apiOrigin == "https://toapis.cn")
     precondition(settingsStore.read()?.apiKey == "local-test-key")
@@ -92,13 +118,15 @@ func runConnectionTests() {
         c.testBegin()
         c.testNotify("item/agentMessage/delta", ["threadId": "thread-a", "turnId": "turn-a", "delta": "先"])
         c.testNotify("item/agentMessage/delta", ["threadId": "thread-a", "turnId": "turn-a", "delta": "回答"])
+        c.testNotify("item/started", ["threadId": "thread-a", "turnId": "turn-a", "item": ["id": "next", "type": "agentMessage"]])
         c.testNotify("item/reasoning/summaryTextDelta", ["threadId": "thread-a", "turnId": "turn-a", "delta": "摘要"])
         c.testNotify("item/agentMessage/delta", ["threadId": "thread-a", "turnId": "turn-a", "delta": "完成"])
         precondition(r.streamEvents.isEmpty)
         c.testNotify("turn/completed", ["threadId": "thread-a", "turn": ["id": "turn-a", "status": "completed"]])
         drain()
         precondition(r.text == "先回答完成")
-        precondition(r.streamEvents == ["agent:先回答", "reasoning:摘要", "agent:完成"])
+        precondition(r.streamEvents == ["agent:先回答", "agent-start", "reasoning:摘要", "agent:完成"])
+        precondition(!r.events.contains("agentMessage"))
         precondition(r.completions == ["completed"])
     }
     check("turn/start RPC failure cannot leave busy state") { c, r in
@@ -149,6 +177,22 @@ func runConnectionTests() {
         }
         drain()
         precondition(r.text == "中文回复" && r.completions == ["failed"])
+    }
+    check("command output batches updates and delivers the exact final text") { c, r in
+        c.testBegin()
+        let item: JSON = ["type": "commandExecution", "id": "command-a", "command": "inspect"]
+        c.testNotify("item/started", ["item": item])
+        for _ in 0..<15 {
+            c.testNotify("item/commandExecution/outputDelta", ["itemId": "command-a", "delta": "图纸\n"])
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        let partial = String(repeating: "图纸\n", count: 15)
+        precondition(r.commandEvents.count == 2 && r.commandEvents.last?.0 == partial)
+        c.testNotify("item/commandExecution/outputDelta", ["itemId": "command-a", "delta": "完成"])
+        c.testNotify("item/completed", ["item": item])
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        precondition(r.commandEvents.count == 3 && r.commandEvents.last?.0 == partial + "完成"
+                     && r.commandEvents.last?.1 == true)
     }
     check("native attempt number remains accurate after partial progress") { c, r in
         c.testBegin()
@@ -278,7 +322,11 @@ func runConnectionTests() {
     NSApp.appearance = NSAppearance(named: .darkAqua)
     let questionWindow = MainWindowController()
     questionWindow.testUserQuestionsUI()
-    print("PASS nonmodal question cards, multi-question options, freeform, skip and lifecycle cleanup")
+    print("PASS independent radio selection across questions, freeform, skip and lifecycle cleanup")
+    MainWindowController().testModelSelectorUI()
+    print("PASS combined GPT-only model and effort menu, separate saved choices and custom model")
+    MainWindowController().testDefaultModelMigration()
+    print("PASS default GPT 6.1 model and migration from saved GLM selection")
     let window = MainWindowController()
     let parallelApp = AppDelegate()
     parallelApp.testParallelHistoryAndSwitching()
@@ -291,6 +339,8 @@ func runConnectionTests() {
     window.testConnectionUI()
     drain()
     print("PASS retry label, stop/send buttons, completion and marquee cleanup")
+    MainWindowController().testCommandHighlightsUI()
+    print("PASS in-flight command highlights survive unrelated events and stop on completion or pause")
     window.testRetryMessageUI()
     drain()
     print("PASS only the latest user message can be edited and retried")
@@ -311,18 +361,22 @@ func runConnectionTests() {
     print("PASS processing time updates, completes once, restores from history and clears on reset")
     let spacedAssistantBubble = MessageBubble(role: "Agent", text: "\n\n改配置，然后查任务状态\n\n")
     precondition(spacedAssistantBubble.label.stringValue == "改配置，然后查任务状态")
+    precondition(spacedAssistantBubble.label.alignment == .left)
     let streamedAssistantBubble = MessageBubble(role: "Agent", text: "\n\n")
     streamedAssistantBubble.testAppendAssistantDelta("\n\n流式回答")
     streamedAssistantBubble.testAppendAssistantDelta("完成\n\n")
     streamedAssistantBubble.testFinishAssistantText()
     precondition(streamedAssistantBubble.label.stringValue == "流式回答完成")
+    precondition(streamedAssistantBubble.label.alignment == .left)
     precondition(streamedAssistantBubble.fittingSize.height < 50)
-    print("PASS assistant bubbles trim blank lines at their edges")
+    print("PASS assistant text stays left aligned for history and streaming and trims outer blank lines")
     window.testAppendTranscriptMessages(130)
     precondition(window.testVisibleTranscriptCount == 120 && window.testDeferredTranscriptCount == 10)
     window.testLoadOlderTranscript()
     precondition(window.testVisibleTranscriptCount == 130 && window.testDeferredTranscriptCount == 0)
     print("PASS live transcript stays bounded and older messages can be loaded")
+    window.testLongSessionScrollAnchors()
+    print("PASS transcript follows new content and preserves the reading position in both panes")
     let reasoningCard = ReasoningSummaryView(text: "点击整块卡片都能展开");
     reasoningCard.frame = NSRect(x: 10, y: 10, width: 400, height: 80)
     let hitTestHost = NSView(frame: NSRect(x: 0, y: 0, width: 500, height: 120))
@@ -370,9 +424,38 @@ func runConnectionTests() {
     try! bitmap.representation(using: .png, properties: [:])!.write(to: previewFile)
     window.testImagePreviewUI(fileURL: previewFile)
     drain()
-    print("PASS live/history image buttons, full-screen preview, Escape and missing files")
+    print("PASS live/history image sidebar, rectangle mask coordinates, fullscreen, Escape and missing files")
     window.testComposerScrolling(imageURL: previewFile, documentURL: note)
     drain()
     print("PASS multiline sidebar titles and long composer scrolling at narrow/wide sizes with attachments")
-    print("\(passed + 10) connection, attachment, settings and UI tests passed")
+    print("\(passed + 14) connection, attachment, settings and UI tests passed")
+}
+
+private func runImageGenerationLiveTests() {
+    let root = URL(fileURLWithPath: ProcessInfo.processInfo.environment["ZHUSHOU_IMAGE_LIVE_TEST"]!)
+    let generator = ImageGenerationService()
+    let jobs: [JSON] = [
+        ["prompt": "A simple architectural model of a small cream house with a blue door, on a pale green background, no text.", "quality": "1K", "size": "3:2"],
+        ["prompt": "Keep the composition and the building. Turn the blue door into a red door.", "quality": "1K", "image_paths": [root.appendingPathComponent("base.png").path]],
+        ["prompt": "Change only the blue door inside the white mask into a red door. Preserve everything outside the mask.", "quality": "1K", "image_paths": [root.appendingPathComponent("base.png").path], "mask_path": root.appendingPathComponent("mask.png").path]
+    ]
+    for (index, args) in jobs.enumerated() {
+        if let selected = ProcessInfo.processInfo.environment["ZHUSHOU_IMAGE_LIVE_JOB"], selected != String(index+1) { continue }
+        var finished = false
+        var failure: Error?
+        generator.generate(arguments: args,apiKey: "",apiOrigin: "https://toapis.cn",outputRoot: root,
+            progress: { title, detail in print("LIVE \(index+1): \(title) \(detail ?? "")") },
+            completion: { result in
+                DispatchQueue.main.async {
+                    switch result {
+                    case .success(let urls): print("LIVE PASS \(index+1): \(urls.map(\.path))")
+                    case .failure(let error): failure = error
+                    }
+                    finished = true
+                }
+            })
+        let deadline = Date().addingTimeInterval(650)
+        while !finished && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
+        precondition(finished && failure == nil, "Live image job \(index+1) failed: \(failure?.localizedDescription ?? "timeout")")
+    }
 }

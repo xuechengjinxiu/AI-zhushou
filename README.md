@@ -1,20 +1,33 @@
 # Desktop Agent · 筑手
 
-面向建筑设计和日常项目工作的本地桌面 Agent。仓库包含 macOS 原生客户端、Windows 桌面客户端，以及早期 Python 桌面 / 网页原型。两端当前版本为 **v0.6.0 · build56**，默认开发分支为 `main`。build56 修复了连续提问时的回复流程，顶部「待回答」可跳到下一张问题卡。
+面向建筑设计和日常项目工作的本地桌面 Agent。仓库包含 macOS 原生客户端、Windows 桌面客户端，以及早期 Python 桌面 / 网页原型。当前源码版本：macOS、Windows 与 Ubuntu **v0.7.0 · build66**。默认开发分支为 `main`。
 
 正式客户端通过内置 Codex App Server 与兼容 Responses API 的模型服务通信，可以读取附件、修改项目文件、运行本机工具、生成图片，并展示任务状态与执行记录。模型服务地址和 API Key 由每位使用者首次启动时自行配置。
+
+构建与发布请查阅 [三平台打包与发布手册](docs/PACKAGING.md)。后续维护任务从 [AGENTS.md](AGENTS.md) 进入。
 
 ## 功能
 
 - 项目文件夹与通用会话、历史任务恢复和删除。
 - 流式回复、可折叠思考摘要、可展开的命令与输出记录。
+- macOS 中，命令运行时会扫过一条高光，结束或暂停时停止；Agent 回复正文统一左对齐。
 - 图片、音频、文件和文件夹附件，图片预览与剪贴板粘贴。
 - 任务停止、调整方向、待处理消息队列，以及最多 3 个并行运行任务。
 - 任务中途提问：支持 1–3 个问题、选项或自由输入，回答后继续执行；可跳过，停止任务会关闭待答问题。macOS / Windows 均支持。
-- 可切换模型和推理强度；默认模型为 `glm-5.3-flash`。
+- 输入框底部的同一个菜单可切换模型和推理强度。macOS 默认使用 `gpt-6.1-sol`，预设菜单只列 GPT；Windows 与 Ubuntu 默认使用 `glm-5.3-flash`。
 - 默认按需确认，也可由使用者切换到完全访问模式。
 
 模型选项还包括 `gpt-5.6-sol`、`gpt-6-astra` 和 `gpt-6.1-sol`，实际可用性取决于配置的 API 服务。CAD、3D 建模等任务需要电脑已安装对应软件或解析工具。
+
+macOS 和 Windows 界面采用贯穿历史栏、会话区和工作栏的深海军蓝背景，带靛蓝、青蓝光晕和细线角标。
+
+## v0.7.0 图片生成与编辑
+
+默认安装 `zhushou-image` skill，使用 Gemini Nano Banana 3 Official，支持文生图、最多14张参考图的图生图，以及 PNG 遮罩局部修改。直接在会话描述需求并添加原图即可。默认1K；图生图按方向校正后的第一张原图匹配最接近的接口比例。
+
+点击原图或生成图，右侧工作记录切换为图片编辑区，提供「框选」「涂抹」「画笔」、撤销、清空、画笔颜色。框选/涂抹限定修改范围，画笔额外提供颜色或形状提示；填写修改描述并点「生成修改」。支持1K/2K/4K/8K，生成结果显示在会话中，可继续点击修改。未标注时修改整张图。「全屏查看」仍可查看大图。
+
+生图服务独立使用 ToAPIs。生图 Key 从用户配置读取。macOS 修改 `~/Library/Application Support/CodexGLM/ImageAPI/api-settings.plist` 的 `apiKey`，Windows 修改 `%APPDATA%\CodexGLM\image-api-key.txt`，Ubuntu 在用户数据目录下使用同名文本文件。安装包不包含凭证。原图和遮罩会上传到接口，局部编辑会一起缩放至接口允许的像素预算，确保尺寸和方向一致；输出从接口支持的比例中选择，可能与原图像素尺寸不同。
 
 ## 目录
 
@@ -22,7 +35,8 @@
 | --- | --- |
 | `work/app-src/` | macOS Swift / AppKit 客户端、应用信息、图标生成和构建脚本 |
 | `work/app-src/tests/` | macOS 连接、附件、消息队列与界面回归测试，以及引擎诊断脚本 |
-| `work/windows-app/` | Windows Python / Tk 客户端、PyInstaller 配置和一键构建工具 |
+| `work/windows-app/` | Windows / Ubuntu 共用的 Python / Tk 客户端、Windows 构建工具 |
+| `work/linux-app/` | Ubuntu 安装、打包和离线自检入口 |
 | `work/windows-app/tests/` | Windows 源码、打包和界面回归测试 |
 | `work/package-windows-kit.py` | 生成带运行时归档与校验清单的 Windows 源码构建包 |
 | `outputs/codex-glm-mvp/` | 早期 Python 桌面 / 网页原型，使用 Chat Completions API |
@@ -39,60 +53,16 @@ git clone http://139.9.181.38:8848/xuechengjinxiu/desktop-agent.git
 cd desktop-agent
 ```
 
-## 构建 macOS 客户端
+## 快速打包
 
-环境：Apple Silicon Mac、macOS 14 或更新版本、Xcode Command Line Tools（`swiftc`、`sips`、`iconutil`、`codesign`、`hdiutil`）。可使用 `xcode-select --install` 安装命令行开发工具。
+| 目标 | 从仓库根目录执行 |
+| --- | --- |
+| Mac · Apple Silicon | `MAC_ARCH=arm64 zsh work/app-src/build.sh` |
+| Mac · Intel | `MAC_ARCH=x86_64 zsh work/app-src/build.sh` |
+| Windows x64 | 在 Windows 双击 `work/windows-app/build-windows.cmd`，或运行 [Windows 构建工作流](.github/workflows/build-windows.yml) |
+| Ubuntu x64 | `python3 work/linux-app/package.py` |
 
-先准备与本项目兼容的两个 ARM64 引擎可执行文件，放在：
-
-```text
-work/codex-server/codex-app-server
-work/codex-server/codex-code-mode-host
-```
-
-当前版本使用 `codex-cli 0.154.0-alpha.6.2`，文件来源与预期校验值见 [CODEX-BINARY-SOURCE.txt](work/CODEX-BINARY-SOURCE.txt)。这两个文件不在 Git 中，也不会由 macOS 构建脚本自动下载；可以从维护者提供的对应运行组件或现有同版本应用的 `Contents/Resources/` 中复制。下面把 `RUNTIME_SOURCE` 替换为实际资源目录：
-
-```bash
-RUNTIME_SOURCE="/absolute/path/to/Contents/Resources"
-mkdir -p work/codex-server
-install -m 755 "$RUNTIME_SOURCE/codex-app-server" work/codex-server/codex-app-server
-install -m 755 "$RUNTIME_SOURCE/codex-code-mode-host" work/codex-server/codex-code-mode-host
-shasum -a 256 work/codex-server/codex-app-server work/codex-server/codex-code-mode-host
-```
-
-确认 SHA-256 与来源文件一致后，在仓库根目录执行：
-
-```bash
-zsh work/app-src/build.sh
-```
-
-脚本默认构建本机架构。加上 `MAC_ARCH=x86_64` 可构建 Intel 版，加上 `MAC_ARCH=arm64` 可构建 Apple Silicon 版。带版本和架构的 DMG 写入 `outputs/`。脚本采用本地 ad-hoc 签名；公开分发需另外配置 Developer ID 签名与 Apple 公证。
-
-## 构建 Windows 客户端
-
-环境：Windows 10/11 x64、Python 3.11–3.13 x64（保留 Tcl/Tk）、PowerShell，以及首次构建所需的网络访问。
-
-在 PowerShell 中执行：
-
-```powershell
-cd work\windows-app
-.\build-windows.ps1
-```
-
-也可以双击 `work/windows-app/build-windows.cmd`。脚本创建独立构建环境、安装 PyInstaller / Pillow / tkinterdnd2，并下载固定版本 `0.154.0` 的 Codex Windows 运行组件。下载归档来自 npm 镜像，必须通过脚本中固定的 SHA-256 校验；本机已有归档时可以复用。
-
-构建流程运行回归测试，并在临时目录真实启动打包后的 EXE 完成离线自检，全部成功后生成：
-
-```text
-work/windows-app/dist/筑手/筑手.exe
-work/windows-app/outputs/Zhushou-Windows-x64.zip
-work/windows-app/outputs/Zhushou-Windows-x64-v0.6.0-build56.zip
-work/windows-app/outputs/Zhushou-Windows-x64-v0.6.0-build56.zip.sha256
-```
-
-使用者无需安装 Python 或 Codex CLI。分发时提供完整 ZIP，保留 EXE 旁的 `_internal` 文件夹。详细说明见 [README-Windows.md](work/windows-app/README-Windows.md) 和 [README-USER.txt](work/windows-app/README-USER.txt)。
-
-需要提供自带运行时归档的源码构建包时，先准备 `work/windows-app/vendor/openai-codex-0.154.0-win32-x64.tgz`（Windows 构建脚本首次下载后会保留该文件），再在仓库根目录执行 `python3 work/package-windows-kit.py`。
+请按 [发布手册](docs/PACKAGING.md) 准备工具链、校验运行时和验收产物。另见 [Windows 使用说明](work/windows-app/README-USER.txt) 与 [Ubuntu 安装说明](work/linux-app/README.md)。
 
 ## 首次使用与本机数据
 
@@ -101,9 +71,28 @@ work/windows-app/outputs/Zhushou-Windows-x64-v0.6.0-build56.zip.sha256
 3. 输入任务、添加附件并选择模型。Enter 发送，Shift + Enter 换行。
 4. 运行中可停止、补充要求并调整方向，或把消息加入待处理队列。
 
-API Key 和历史会话保存在本机：macOS 使用 `~/Library/Application Support/CodexGLM/`，API 设置文件权限为 `0600`；Windows 使用 `%APPDATA%\CodexGLM\`，API Key 使用 Windows DPAPI 保护。不要把这些目录提交到仓库。生成的图片保存到工作区 `.codex-glm/generated-images/`。
+API Key 和历史会话保存在本机：macOS 使用 `~/Library/Application Support/CodexGLM/`，API 设置文件权限为 `0600`；Windows 使用 `%APPDATA%\CodexGLM\`，API Key 使用 Windows DPAPI 保护；Ubuntu 使用 `${XDG_DATA_HOME:-~/.local/share}/zhushou/`，API Key 文件权限为 `0600`。不要把这些目录提交到仓库。生成的图片保存到工作区 `.codex-glm/generated-images/`。
 
-两端配置的上下文窗口为 128000，自动压缩阈值为 112000。模型流空闲超时为 180 秒；客户端连续 5 分钟无进展会恢复连接，工具执行期间暂停该检测。
+上下文窗口默认是 128000，自动压缩阈值默认是 112000。两端都在每次启动 App Server 时读取独立配置文件；更改后重启会话生效。
+
+- macOS：`~/Library/Application Support/CodexGLM/context-settings.json`
+- Windows：`%APPDATA%\CodexGLM\context-settings.json`
+
+示例：
+
+```json
+{
+  "model_context_window": 128000,
+  "model_auto_compact_token_limit": 112000,
+  "model_context_limits": {
+    "glm-5.3-flash": 128000
+  }
+}
+```
+
+`model_context_limits` 可选，用于声明某个模型服务实际提供的上下文上限；配置窗口或压缩阈值超过该模型上限时，客户端会停止启动并提示调整。无效 JSON、非整数值、超出 1024–2000000 的窗口，或不小于窗口的压缩阈值都会被拒绝。直接改 App Server 的 `config.toml` 不会改变此用户配置。
+
+模型流空闲超时为 180 秒；客户端连续 5 分钟无进展会恢复连接，工具执行期间暂停该检测。
 
 ## 验证
 

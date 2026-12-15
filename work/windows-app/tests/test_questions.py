@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
@@ -11,6 +12,63 @@ import codex_glm_windows as app
 
 QUESTIONS = [{"id": "style", "question": "沟通方式？", "options": [{"label": "简短直接"}, {"label": "多解释一点"}]},
              {"id": "scope", "question": "修改范围？"}]
+
+
+class ContextWindowSettingsTests(unittest.TestCase):
+    def test_missing_file_is_created_with_defaults_and_reloaded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "context-settings.json"
+            self.assertEqual(app.load_context_window_settings(Path(directory), "glm-5.3-flash"),
+                             (128_000, 112_000))
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {
+                "model_context_window": 128_000,
+                "model_auto_compact_token_limit": 112_000,
+                "model_context_limits": {},
+            })
+            path.write_text(json.dumps({
+                "model_context_window": 65_536,
+                "model_auto_compact_token_limit": 60_000,
+            }), encoding="utf-8")
+            self.assertEqual(app.load_context_window_settings(Path(directory), "gpt-6.1-sol"),
+                             (65_536, 60_000))
+
+    def test_compact_limit_must_be_inside_context_window(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "context-settings.json"
+            for compact in (0, -1, 128_000, 128_001, True):
+                path.write_text(json.dumps({
+                    "model_context_window": 128_000,
+                    "model_auto_compact_token_limit": compact,
+                }), encoding="utf-8")
+                with self.subTest(compact=compact), self.assertRaises(ValueError):
+                    app.load_context_window_settings(Path(directory), "glm-5.3-flash")
+
+    def test_selected_model_limit_is_enforced_when_declared(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "context-settings.json"
+            path.write_text(json.dumps({
+                "model_context_window": 65_536,
+                "model_auto_compact_token_limit": 60_000,
+                "model_context_limits": {"gpt-6.1-sol": 32_768},
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "上下文上限是 32768"):
+                app.load_context_window_settings(Path(directory), "gpt-6.1-sol")
+            self.assertEqual(app.load_context_window_settings(Path(directory), "another-model"),
+                             (65_536, 60_000))
+
+    def test_malformed_and_out_of_range_values_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "context-settings.json"
+            path.write_text("{bad json", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                app.load_context_window_settings(Path(directory), "glm-5.3-flash")
+            for window in (True, 0, 1_023, 2_000_001, "128000"):
+                path.write_text(json.dumps({
+                    "model_context_window": window,
+                    "model_auto_compact_token_limit": 100,
+                }), encoding="utf-8")
+                with self.subTest(window=window), self.assertRaises(ValueError):
+                    app.load_context_window_settings(Path(directory), "glm-5.3-flash")
 
 
 class UserQuestionProtocolTests(unittest.TestCase):
