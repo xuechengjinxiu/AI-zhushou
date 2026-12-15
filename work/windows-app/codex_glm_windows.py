@@ -42,7 +42,7 @@ except ImportError:
 
 DEFAULT_MODEL = "glm-5.3-flash"
 APP_VERSION = "0.7.0"
-APP_BUILD = 67
+APP_BUILD = 69
 DEFAULT_MODEL_CONTEXT_WINDOW = 128_000
 DEFAULT_MODEL_AUTO_COMPACT_TOKEN_LIMIT = 112_000
 MAX_MODEL_CONTEXT_WINDOW = 2_000_000
@@ -481,7 +481,7 @@ class ImageEditor:
         self.tool = tk.StringVar(value="涂抹")
         controls = tk.Frame(self.frame, bg="#111a2d", highlightthickness=1,
                             highlightbackground="#506184", bd=0)
-        controls.grid(row=2, column=0, sticky="n", pady=(10, 0))
+        self.controls = controls
         def choose():
             value = colorchooser.askcolor(self.brush_color, parent=owner.window)[1]
             if value:
@@ -503,18 +503,19 @@ class ImageEditor:
         ttk.Button(controls, text="↶", width=3, command=self.undo).grid(row=0, column=4, padx=(6, 1))
         ttk.Button(controls, text="清空", width=5, command=self.clear).grid(row=0, column=5, padx=(1, 5))
         self.canvas = tk.Canvas(self.frame, bg=EDITOR_BG, highlightthickness=0, cursor="crosshair")
+        controls.place(in_=self.canvas, relx=0.5, y=10, anchor="n")
         self.canvas.grid(row=1, column=0, sticky="nsew", padx=12, pady=(4, 0))
         options = tk.Frame(self.frame, bg=EDITOR_BG)
-        options.grid(row=3, column=0, sticky="ew", padx=14, pady=(10, 0))
+        options.grid(row=2, column=0, sticky="ew", padx=14, pady=(10, 0))
         tk.Label(options, text="清晰度", bg=EDITOR_BG, fg="#d8e2f2",
                  font=(UI_FONT, 10, "bold")).pack(side="left")
         self.quality = tk.StringVar(value="1K")
         ttk.Combobox(options, values=("1K", "2K", "4K", "8K"), textvariable=self.quality,
                      state="readonly", width=7).pack(side="left", padx=(10, 0))
-        tk.Label(self.frame, text="描述修改内容", bg=EDITOR_BG, fg="#d8e2f2",
-                 anchor="w", font=(UI_FONT, 10, "bold")).grid(row=4, column=0, sticky="ew", padx=14, pady=(12, 4))
+        tk.Label(self.frame, text="修改描述", bg=EDITOR_BG, fg="#d8e2f2",
+                 anchor="w", font=(UI_FONT, 10, "bold")).grid(row=3, column=0, sticky="ew", padx=14, pady=(12, 4))
         composer = tk.Frame(self.frame, bg=EDITOR_BG)
-        composer.grid(row=5, column=0, sticky="ew", padx=12, pady=(0, 10))
+        composer.grid(row=4, column=0, sticky="ew", padx=12, pady=(0, 10))
         composer.grid_columnconfigure(0, weight=1)
         self.prompt = tk.Text(composer, height=1, wrap="word", font=(UI_FONT, 11), relief="solid", bd=1)
         if sys.platform == "win32":
@@ -555,7 +556,7 @@ class ImageEditor:
 
     def show_status(self, message):
         self.status.configure(text=message)
-        self.status.grid(row=6, column=0, sticky="ew", padx=12, pady=5)
+        self.status.grid(row=5, column=0, sticky="ew", padx=12, pady=5)
 
     def point(self, event):
         x, y, w, h = self.rect
@@ -1847,6 +1848,9 @@ class CodexGLMWindow:
             return
         selected._render_history(cls._shared_history_snapshot())
         selected.root.grid()
+        selected.root.tkraise()
+        # Raise the destination before removing inactive frames so the host
+        # never presents an empty surface during a history switch.
         selected.root.tkraise()
         for window in live:
             if window is selected:

@@ -6852,8 +6852,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 ])
                 container.layoutSubtreeIfNeeded()
             }
-            activeWindowController?.conversationView.isHidden = true
+            let previous = activeWindowController?.conversationView
             next.isHidden = false
+            container.layoutSubtreeIfNeeded()
+            #if CONNECTION_TESTS
+            previous?.isHidden = true
+            #else
+            next.alphaValue = 0
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.14
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                next.animator().alphaValue = 1
+                previous?.animator().alphaValue = 0
+            } completionHandler: {
+                previous?.isHidden = true
+                previous?.alphaValue = 1
+            }
+            #endif
         }
         activeWindowController = controller
         controller.showSharedHistory(sharedHistory())

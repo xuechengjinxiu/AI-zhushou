@@ -1,6 +1,6 @@
 # Desktop Agent · 筑手
 
-面向建筑设计和日常项目工作的本地桌面 Agent。仓库包含 macOS 原生客户端、Windows 桌面客户端，以及早期 Python 桌面 / 网页原型。当前源码版本：macOS、Windows 与 Ubuntu **v0.7.0 · build67**。默认开发分支为 `main`。
+面向建筑设计和日常项目工作的本地桌面 Agent。仓库包含 macOS 原生客户端、Windows 桌面客户端，以及早期 Python 桌面 / 网页原型。当前源码版本：macOS、Windows 与 Ubuntu **v0.7.0 · build69**。默认开发分支为 `main`。
 
 正式客户端通过内置 Codex App Server 与兼容 Responses API 的模型服务通信，可以读取附件、修改项目文件、运行本机工具、生成图片，并展示任务状态与执行记录。模型服务地址和 API Key 由每位使用者首次启动时自行配置。
 
@@ -49,7 +49,7 @@ Git 管理源码、文档、测试和构建配置。运行时二进制、安装�
 ## 获取源码
 
 ```bash
-git clone http://139.9.181.38:8848/xuechengjinxiu/desktop-agent.git
+git clone https://github.com/xuechengjinxiu/AI-zhushou.git
 cd desktop-agent
 ```
 
