@@ -1,6 +1,6 @@
 # 筑手打包与发布手册
 
-修改完成后，从仓库根目录按下表选择构建入口。一次完整发布有 **4 个目标包**，因为 macOS 区分两种处理器。打包和安装是两件事：构建包可以在开发机生成，安装验证需要相应的运行环境。
+修改完成后，从仓库根目录按下表选择构建入口。默认交付目标为 macOS Apple Silicon（arm64）和 Windows x64。仅在用户明确要求时构建 Intel Mac（x86_64）、Ubuntu 或其他目标。打包和安装是两件事：构建包可以在开发机生成，安装验证需要相应的运行环境。
 
 | 目标 | 构建机 | 构建命令 | 带版本的交付产物 |
 | --- | --- | --- | --- |
@@ -16,7 +16,7 @@
 3. 跑受影响平台的测试，再打包。对产物核对版本、架构和 SHA-256；从打包后的文件安装或启动一次。旧包可能已移走，`outputs/` 为空不代表构建入口丢失。
 4. 交付时记录「版本、架构、包路径、SHA-256、测试环境及结果」。压缩包仅包含程序和规定的运行时，别复制工作目录、API Key 或个人会话。
 
-## macOS：先测试，再打两个 DMG
+## macOS：按目标架构测试并构建 DMG
 
 安装命令行工具：`xcode-select --install`。脚本先检查 `work/codex-server/` 的两个引擎是否匹配所选架构；不匹配时会从 `work/build/` 的架构专用缓存取固定 npm 归档，缺失时用 `npm pack` 下载。因此首次构建缺少本地运行时的架构需要 Node.js/npm 和网络。手工放入的引擎应来自官方，按 [运行时来源清单](../work/CODEX-BINARY-SOURCE.txt) 校验。已有 ARM64 本地引擎使用 `0.154.0-alpha.6.2`；如果走 npm 回退路径，用的是 `0.154.0`，发布记录注明实际版本。
 
@@ -30,8 +30,9 @@ swiftc -D CONNECTION_TESTS -target "${ARCH}-apple-macosx14.0" \
 "work/build/connection-tests-${ARCH}"
 
 MAC_ARCH=arm64 zsh work/app-src/build.sh
-MAC_ARCH=x86_64 zsh work/app-src/build.sh
 ```
+
+用户明确要求 Intel Mac 包时，运行 `MAC_ARCH=x86_64 zsh work/app-src/build.sh`。
 
 在 Apple Silicon 上测试 Intel 代码时，把上段的 `ARCH` 改成 `x86_64`，用 `arch -x86_64 work/build/connection-tests-x86_64` 运行（需 Rosetta）。只有在真实 Intel Mac 安装启动，才算原生 Intel 验证。
 

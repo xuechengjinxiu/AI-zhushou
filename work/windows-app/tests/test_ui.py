@@ -113,6 +113,7 @@ class AgentProgressTests(unittest.TestCase):
 class PendingQueueTests(unittest.TestCase):
     def setUp(self):
         self.window = object.__new__(app.CodexGLMWindow)
+        self.window.active_image_edits = set()
         self.window.pending_direction_queue = []
         self.window.pending_dispatch_token = None
         self.window.closed = False
@@ -145,6 +146,29 @@ class PendingQueueTests(unittest.TestCase):
         self.callbacks.clear()
         for callback in callbacks:
             callback()
+
+    def test_identical_image_edit_is_only_sent_once_while_active_or_queued(self):
+        self.window.busy = False
+        self.window.client.retrying = False
+        self.window._history_is_deleting = Mock(return_value=False)
+        first = (b"image", "去字", "1K", "[]")
+        second = (b"image", "去字", "2K", "[]")
+        args = {"prompt": "去字", "image_paths": ["a.png"]}
+        self.window.submit_image_edit(args, first)
+        self.window.submit_image_edit(dict(args, image_paths=["b.png"]), first)
+        self.assertFalse(self.window.pending_direction_queue)
+        self.window.submit_image_edit(args, second)
+        self.window.submit_image_edit(args, second)
+        self.assertEqual(len(self.window.pending_direction_queue), 1)
+        self.window.turn_completed("completed")
+        self.flush()
+        self.window.submit_image_edit(args, second)
+        self.assertFalse(self.window.pending_direction_queue)
+        self.window.turn_completed("completed")
+        self.flush()
+        self.assertEqual(self.window.client.send_turn.call_count, 2)
+        self.assertIsNone(self.window.image_edit_status(second))
+        self.window.clear_attachments.assert_not_called()
 
     def test_completed_turns_send_fifo_once_and_preserve_attachments(self):
         first = self.queue("first", "/tmp/reference.png")
@@ -242,6 +266,30 @@ class PendingQueueTests(unittest.TestCase):
 
 
 class DesktopLayoutTests(unittest.TestCase):
+    def test_streamed_and_restored_file_links(self):
+        with tempfile.TemporaryDirectory() as folder:
+            window = object.__new__(app.CodexGLMWindow)
+            root = app.tk.Tk()
+            self.addCleanup(root.destroy)
+            window.chat = app.tk.Text(root)
+            window.chat.pack()
+            window.workspace = Path(folder)
+            window._follow_output = Mock()
+            window.finish_reasoning = Mock()
+            window.busy = window.current_assistant = False
+            first = "[下载模型](<文件 目录/"
+            second = "模型.zip>) 和 [说明](https://example.org)"
+            window.agent_delta(first)
+            window.agent_delta(second)
+            window.agent_message_done()
+            window.append_chat("Agent", first + second, "agent")
+            ranges = window.chat.tag_ranges("message_link")
+            self.assertEqual([window.chat.get(a, b) for a, b in zip(ranges[::2], ranges[1::2])],
+                             ["下载模型", "说明"] * 2)
+            self.assertIn("target:" + str(Path(folder) / "文件 目录" / "模型.zip"), window.chat.tag_names(ranges[0]))
+            self.assertIn("target:https://example.org", window.chat.tag_names(ranges[2]))
+
+
     def test_parallel_tasks_switch_views_inside_one_system_window(self):
         with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {"APPDATA": temporary}):
             root = app.tk.Tk()

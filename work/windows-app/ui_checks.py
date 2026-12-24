@@ -264,15 +264,31 @@ def run_ui_checks(window) -> None:
         editor = window.image_editor
         editor.render()
         assert editor.image is not None and editor.photo is not None
+        def check_artwork():
+            x, y, w, h = editor.rect
+            cx, cy = x + w / 2, y + h / 2
+            items = editor.canvas.find_overlapping(cx, cy, cx, cy)
+            assert "artwork" in editor.canvas.gettags(items[-1])
+            root = editor.frame
+            control = editor.controls
+            hit = root.winfo_containing(control.winfo_rootx() + 3, control.winfo_rooty() + 3)
+            assert hit is not None and str(hit).startswith(str(control))
+        check_artwork()
         assert str(editor.frame) in tuple(map(str,window.panes.panes()))
         assert str(window.inspector_panel) not in tuple(map(str,window.panes.panes()))
+        artwork = editor.canvas.find_withtag("artwork")
         for tool in ("框选", "涂抹", "画笔"):
             editor.tool.set(tool)
             x, y, w, h = editor.rect
             editor.begin(SimpleNamespace(x=x+w*0.2,y=y+h*0.25))
             editor.end(SimpleNamespace(x=x+w*0.4,y=y+h*0.5))
+        check_artwork()
+        editor.render()
+        assert editor.canvas.find_withtag("artwork") == artwork and len(artwork) == 1
+        assert len(editor.marks) == 3
         editor.prompt.insert("1.0", "把选中区域改成红色")
         args = editor.export()
+        assert args["quality"] == "1K"
         with Image.open(args["image_paths"][0]) as base, Image.open(args["mask_path"]) as mask:
             assert base.size == mask.size
             assert set(mask.getdata()) == {0,255}

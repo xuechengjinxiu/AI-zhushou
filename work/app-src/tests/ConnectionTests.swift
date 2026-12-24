@@ -334,6 +334,8 @@ func runConnectionTests() {
     window.testPauseResumeUI()
     drain()
     print("PASS pause/start resumes automatically once without user input and preserves queued work")
+    MainWindowController().testImageEditQueue()
+    print("PASS image edit deduplication across active and pending turns")
     window.testPendingQueueUI()
     print("PASS queued messages preserve order, scroll, delete independently and pause on interruption")
     window.testConnectionUI()
@@ -341,6 +343,10 @@ func runConnectionTests() {
     print("PASS retry label, stop/send buttons, completion and marquee cleanup")
     MainWindowController().testCommandHighlightsUI()
     print("PASS in-flight command highlights survive unrelated events and stop on completion or pause")
+    for revert in [true, false] {
+        MainWindowController().testRetryPreservesEarlierMessages(revert: revert)
+    }
+    print("PASS retry preserves scrollable and deferred history for empty revert and rollback responses")
     window.testRetryMessageUI()
     drain()
     print("PASS only the latest user message can be edited and retried")
@@ -359,6 +365,15 @@ func runConnectionTests() {
     precondition(processingDuration(from: ["durationMs": NSNull()]) == nil)
     window.testProcessingTimeUI()
     print("PASS processing time updates, completes once, restores from history and clears on reset")
+    let links = MessageBubble(role: "Agent", text: "[下载模型](<文件 目录/", workspace: URL(fileURLWithPath: "/tmp", isDirectory: true))
+    links.testAppendAssistantDelta("模型.zip>) 和 [说明](https://example.org)")
+    links.testFinishAssistantText()
+    precondition(links.label.stringValue == "下载模型 和 说明")
+    let linkedText = links.label.superview!.subviews.compactMap { $0 as? NSTextView }.first!
+    let target = linkedText.textStorage!.attribute(.link, at: 0, effectiveRange: nil) as? URL
+    precondition(target?.path == "/tmp/文件 目录/模型.zip")
+    precondition(links.sourceText.contains("模型.zip>"))
+    print("PASS streamed reply preserves source links and resolves file paths containing spaces")
     let spacedAssistantBubble = MessageBubble(role: "Agent", text: "\n\n改配置，然后查任务状态\n\n")
     precondition(spacedAssistantBubble.label.stringValue == "改配置，然后查任务状态")
     precondition(spacedAssistantBubble.label.alignment == .left)
@@ -428,7 +443,17 @@ func runConnectionTests() {
     window.testComposerScrolling(imageURL: previewFile, documentURL: note)
     drain()
     print("PASS multiline sidebar titles and long composer scrolling at narrow/wide sizes with attachments")
-    print("\(passed + 14) connection, attachment, settings and UI tests passed")
+    precondition(parseUpdateName("筑手-macOS-arm64-v0.8.0-build78.dmg", architecture: "arm64")?.build == 78)
+    precondition(parseUpdateName("筑手-macOS-arm64-v0.8.0-build78.dmg", architecture: "arm64")?.version == "0.8.0")
+    precondition(parseUpdateName("筑手-macOS-x86_64-v0.8.0-build78.dmg", architecture: "arm64") == nil)
+    precondition(parseUpdateName("筑手-macOS-arm64-v0.8.0-buildX.dmg", architecture: "arm64") == nil)
+    precondition(parseUpdateName("Zhushou-Windows-x64-v0.8.0-build78.zip", architecture: "arm64") == nil)
+    let avatar = IdenticonView(frame: NSRect(x: 0, y: 0, width: 30, height: 30))
+    let avatarRep = avatar.bitmapImageRepForCachingDisplay(in: NSRect(x: 0, y: 0, width: 30, height: 30))!
+    avatar.cacheDisplay(in: NSRect(x: 0, y: 0, width: 30, height: 30), to: avatarRep)
+    precondition(avatarSeed().count == 32)
+    print("PASS desktop update package names and identicon avatar render")
+    print("\(passed + 15) connection, attachment, settings and UI tests passed")
 }
 
 private func runImageGenerationLiveTests() {

@@ -123,7 +123,15 @@ private final class TurnDurationView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
+private struct ImageEditKey: Equatable {
+    let source: SHA256.Digest
+    let prompt: String
+    let quality: String
+    let marks: [ImageMark]
+}
+
 private struct PendingDirection {
+    var edit: ImageEditKey? = nil
     let id = UUID()
     let items: [JSON]
     let displayText: String
@@ -2028,6 +2036,84 @@ final class RoundedLabel: NSTextField {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
+private final class MessageLinkView: NSTextView {
+    static let pattern = try! NSRegularExpression(pattern: #"\[([^\]\n]+)\]\((?:<([^>\n]+)>|((?:[^()\n]|\([^()\n]*\))+))\)|`((?:/|~/)[^`\n]+)`|(?:https?://|file:///)[^\s<>`\[\]，。]+|(?<![\w:/])(?:/|~/)[^\s<>()`\[\]，。]+"#, options: .caseInsensitive)
+
+    static func render(_ text: String, workspace: URL?, font: NSFont) -> NSAttributedString? {
+        let source = text as NSString
+        let result = NSMutableAttributedString(string: text, attributes: [.font: font, .foregroundColor: NSColor.labelColor])
+        var found = false
+        for match in pattern.matches(in: text, range: NSRange(location: 0, length: source.length)).reversed() {
+            let parts = (1..<match.numberOfRanges).map { match.range(at: $0) }.map {
+                $0.location == NSNotFound ? nil : source.substring(with: $0)
+            }
+            let raw = parts[1] ?? parts[2] ?? parts[3] ?? source.substring(with: match.range)
+            let target: URL
+            if let url = URL(string: raw), let scheme = url.scheme {
+                guard ["http", "https", "file"].contains(scheme.lowercased()),
+                      url.isFileURL ? (url.host ?? "").isEmpty || url.host == "localhost" : url.host != nil else { continue }
+                target = url
+            } else {
+                let path = (raw as NSString).expandingTildeInPath
+                guard !path.hasPrefix("//"), path.hasPrefix("/") || workspace != nil else { continue }
+                target = URL(fileURLWithPath: path, relativeTo: workspace).standardizedFileURL
+            }
+            result.replaceCharacters(in: match.range, with: NSAttributedString(string: parts[0] ?? raw,
+                attributes: [.font: font, .link: target]))
+            found = true
+        }
+        return found ? result : nil
+    }
+
+    private func open(_ url: URL, browser: Bool) {
+        let ws = NSWorkspace.shared
+        if url.isFileURL && !FileManager.default.fileExists(atPath: url.path) {
+            let alert = NSAlert()
+            alert.messageText = "找不到文件或目录"
+            alert.informativeText = url.path
+            alert.runModal()
+        } else if !url.isFileURL {
+            ws.open(url)
+        } else if browser {
+            if let app = ws.urlForApplication(toOpen: URL(string: "https://example.com")!) {
+                ws.open([url], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
+            }
+        } else if url.hasDirectoryPath || (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+            ws.open(url)
+        } else {
+            ws.activateFileViewerSelecting([url])
+        }
+    }
+
+    override func clicked(onLink link: Any, at charIndex: Int) {
+        if let url = link as? URL { open(url, browser: false) }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        var point = convert(event.locationInWindow, from: nil)
+        point.x -= textContainerOrigin.x
+        point.y -= textContainerOrigin.y
+        guard let layoutManager, let textContainer else { return super.menu(for: event) }
+        let glyph = layoutManager.glyphIndex(for: point, in: textContainer)
+        guard glyph < layoutManager.numberOfGlyphs,
+              layoutManager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: textContainer).contains(point),
+              let url = textStorage?.attribute(.link, at: layoutManager.characterIndexForGlyph(at: glyph), effectiveRange: nil) as? URL else {
+            return super.menu(for: event)
+        }
+        let menu = NSMenu()
+        for (title, selector) in [("在浏览器中打开", #selector(browserAction(_:))), ("在访达中显示", #selector(finderAction(_:)))] {
+            if selector == #selector(finderAction(_:)) && !url.isFileURL { continue }
+            let item = menu.addItem(withTitle: title, action: selector, keyEquivalent: "")
+            item.target = self
+            item.representedObject = url
+        }
+        return menu
+    }
+
+    @objc private func browserAction(_ item: NSMenuItem) { if let url = item.representedObject as? URL { open(url, browser: true) } }
+    @objc private func finderAction(_ item: NSMenuItem) { if let url = item.representedObject as? URL { open(url, browser: false) } }
+}
+
 final class MessageBubble: NSBox {
     let role: String
     let label: NSTextField
@@ -2042,7 +2128,13 @@ final class MessageBubble: NSBox {
     private var tracking: NSTrackingArea?
     private var assistantHasVisibleText: Bool
 
-    init(role: String, text: String) {
+    private let linkWorkspace: URL?
+    private var linkedView: MessageLinkView?
+    private(set) var sourceText: String
+
+    init(role: String, text: String, workspace: URL? = nil) {
+        linkWorkspace = workspace
+        sourceText = text
         self.role = role
         let displayText = role == "Agent" ? text.trimmingCharacters(in: .whitespacesAndNewlines) : text
         label = RoundedLabel(displayText, color: role == "你" ? .white : .labelColor, size: 14)
@@ -2072,10 +2164,36 @@ final class MessageBubble: NSBox {
             root.bottomAnchor.constraint(equalTo: contentView!.bottomAnchor),
             widthAnchor.constraint(lessThanOrEqualToConstant: 720)
         ])
+        sourceText = displayText
+        if role == "Agent" { renderLinks() }
         if role == "你" { installEditButton() }
         setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         setContentHuggingPriority(.defaultLow, for: .horizontal)
         translatesAutoresizingMaskIntoConstraints = false
+    }
+
+    private func renderLinks() {
+        guard let body = MessageLinkView.render(sourceText, workspace: linkWorkspace, font: label.font!) else { return }
+        let view = linkedView ?? MessageLinkView()
+        if linkedView == nil {
+            view.isEditable = false
+            view.isSelectable = true
+            view.drawsBackground = false
+            view.textContainerInset = .zero
+            view.textContainer?.lineFragmentPadding = 2
+            view.linkTextAttributes = [.foregroundColor: NSColor.systemBlue, .underlineStyle: NSUnderlineStyle.single.rawValue]
+            view.translatesAutoresizingMaskIntoConstraints = false
+            root.addSubview(view)
+            NSLayoutConstraint.activate([
+                view.leadingAnchor.constraint(equalTo: label.leadingAnchor), view.trailingAnchor.constraint(equalTo: label.trailingAnchor),
+                view.topAnchor.constraint(equalTo: label.topAnchor), view.bottomAnchor.constraint(equalTo: label.bottomAnchor)
+            ])
+            linkedView = view
+        }
+        label.lineBreakMode = .byWordWrapping
+        label.stringValue = body.string
+        label.alphaValue = 0
+        view.textStorage?.setAttributedString(body)
     }
 
     private func installEditButton() {
@@ -2159,14 +2277,21 @@ final class MessageBubble: NSBox {
             : String(delta.drop(while: \.isWhitespace))
         guard !visibleDelta.isEmpty else { return }
         assistantHasVisibleText = true
-        label.stringValue.append(contentsOf: visibleDelta)
+        sourceText.append(contentsOf: visibleDelta)
+        if let linkedView {
+            linkedView.removeFromSuperview()
+            self.linkedView = nil
+            label.alphaValue = 1
+        }
+        label.stringValue = sourceText
     }
 
     func finishAssistantText() {
         guard role == "Agent" else { return }
-        let oldText = label.stringValue
+        let oldText = sourceText
         let trimmed = oldText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed != oldText { label.stringValue = trimmed }
+        if trimmed != oldText { sourceText = trimmed; label.stringValue = trimmed }
+        renderLinks()
         assistantHasVisibleText = !trimmed.isEmpty
     }
 
@@ -2982,7 +3107,7 @@ private final class ImagePreviewController: NSWindowController {
 }
 
 // MARK: - Image editing canvas (coordinates are relative to the oriented image)
-private struct ImageMark {
+private struct ImageMark: Equatable {
     let tool: Int
     var points: [CGPoint]
     let width: CGFloat
@@ -3017,7 +3142,18 @@ private final class ImageEditCanvas: NSView {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         context.saveGState(); context.clip(to: rect)
         context.translateBy(x: rect.minX, y: rect.minY)
-        for mark in marks { drawMark(mark, in: context, width: rect.width, height: rect.height, mask: false) }
+        // Composite the selection once so crossing strokes share one tint.
+        context.saveGState()
+        context.setAlpha(0.32)
+        context.beginTransparencyLayer(auxiliaryInfo: nil)
+        for mark in marks where mark.tool != 2 {
+            drawMark(mark, in: context, width: rect.width, height: rect.height, mask: false)
+        }
+        context.endTransparencyLayer()
+        context.restoreGState()
+        for mark in marks where mark.tool == 2 {
+            drawMark(mark, in: context, width: rect.width, height: rect.height, mask: false)
+        }
         context.restoreGState()
     }
     override func mouseDown(with event: NSEvent) {
@@ -3030,7 +3166,9 @@ private final class ImageEditCanvas: NSView {
     }
     override func mouseDragged(with event: NSEvent) {
         guard drawing, !marks.isEmpty else { return }
-        marks[marks.count-1].points.append(normalized(convert(event.locationInWindow, from: nil)))
+        let point = normalized(convert(event.locationInWindow, from: nil))
+        guard marks[marks.count-1].points.last != point else { return }
+        marks[marks.count-1].points.append(point)
         needsDisplay = true
     }
     override func mouseUp(with event: NSEvent) {
@@ -3042,7 +3180,7 @@ private final class ImageEditCanvas: NSView {
     }
     private func drawMark(_ mark: ImageMark, in ctx: CGContext, width: CGFloat, height: CGFloat, mask: Bool) {
         guard let first = mark.points.first, let last = mark.points.last else { return }
-        let color = mask ? NSColor.white : mark.tool == 2 ? mark.color : NSColor.systemBlue.withAlphaComponent(0.32)
+        let color = mask ? NSColor.white : mark.tool == 2 ? mark.color : NSColor.systemBlue
         ctx.setFillColor(color.cgColor); ctx.setStrokeColor(color.cgColor)
         if mark.tool == 0 {
             ctx.fill(CGRect(x: min(first.x,last.x)*width, y: min(first.y,last.y)*height,
@@ -3088,12 +3226,13 @@ private final class ImageEditorView: NSView {
     private let input = NSTextField(string: "")
     private let status = NSTextField(wrappingLabelWithString: "")
     private let tools = NSSegmentedControl(labels: ["框选", "涂抹", "画笔"], trackingMode: .selectOne, target: nil, action: nil)
-    private let quality = NSPopUpButton()
     private let generate = NSButton(title: "生成修改", target: nil, action: nil)
     private let color = NSColorWell()
     var onClose: (() -> Void)?
     var onPreview: (() -> Void)?
-    var onGenerate: ((JSON) -> Bool)?
+    private var sourceDigest: SHA256.Digest?
+    var submissionStatus: ((ImageEditKey) -> String?)?
+    var onGenerate: ((JSON, ImageEditKey) -> String)?
     private(set) var fileURL: URL?
     init() {
         super.init(frame: .zero)
@@ -3137,15 +3276,6 @@ private final class ImageEditorView: NSView {
         addSubview(windowControls)
         windowControls.topAnchor.constraint(equalTo: topAnchor, constant: 12).isActive = true
         windowControls.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16).isActive = true
-        quality.addItems(withTitles: ["1K", "2K", "4K", "8K"])
-        quality.selectItem(withTitle: "1K")
-        quality.widthAnchor.constraint(equalToConstant: 92).isActive = true
-        quality.setAccessibilityLabel("清晰度")
-        let qualityLabel = RoundedLabel("清晰度", color: NSColor.white.withAlphaComponent(0.78), size: 12, weight: .medium)
-        let options = NSStackView(views: [qualityLabel, quality])
-        options.orientation = .horizontal
-        options.alignment = .centerY
-        options.spacing = 10
         input.placeholderString = "描述你希望如何修改这张图…"
         input.setAccessibilityLabel("图片修改描述")
         input.cell?.isScrollable = true
@@ -3163,13 +3293,13 @@ private final class ImageEditorView: NSView {
         toolbar.centerXAnchor.constraint(equalTo: canvas.centerXAnchor).isActive = true
         toolbar.topAnchor.constraint(equalTo: canvas.topAnchor, constant: 14).isActive = true
         toolbar.heightAnchor.constraint(greaterThanOrEqualToConstant: 34).isActive = true
-        let rows = NSStackView(views: [canvas, options, composer, status])
+        let rows = NSStackView(views: [canvas, composer, status])
         rows.orientation = .vertical
         rows.alignment = .leading
         rows.spacing = 10
         rows.translatesAutoresizingMaskIntoConstraints = false
         addSubview(rows)
-        for item in [canvas, options, composer, status] {
+        for item in [canvas, composer, status] {
             item.widthAnchor.constraint(equalTo: rows.widthAnchor).isActive = true
         }
         canvas.heightAnchor.constraint(greaterThanOrEqualToConstant: 160).isActive = true
@@ -3179,6 +3309,7 @@ private final class ImageEditorView: NSView {
     func present(_ url: URL) {
         fileURL = url
         canvas.load(url)
+        sourceDigest = (try? Data(contentsOf: url, options: .mappedIfSafe)).map { SHA256.hash(data: $0) }
         status.stringValue = canvas.image == nil ? "图片已移动、删除或无法读取。" : ""
         status.isHidden = canvas.image != nil
         isHidden = false
@@ -3196,13 +3327,20 @@ private final class ImageEditorView: NSView {
         status.isHidden = false
         let text = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { status.stringValue = "请先填写修改描述。"; return }
+        guard let sourceDigest else { status.stringValue = "无法读取原图。"; return }
+        let edit = ImageEditKey(source: sourceDigest, prompt: text,
+                                quality: "1K", marks: canvas.marks)
+        if let message = submissionStatus?(edit) {
+            status.stringValue = message
+            return
+        }
         do {
             let root = FileManager.default.urls(for: .applicationSupportDirectory,in: .userDomainMask)[0].appendingPathComponent("CodexGLM/ImageEdits")
             let exported = try canvas.export(to: root)
-            var args: JSON = ["prompt": text, "image_paths": [exported.base.path], "quality": quality.titleOfSelectedItem ?? "1K", "size": "auto"]
+            var args: JSON = ["prompt": text, "image_paths": [exported.base.path], "quality": edit.quality, "size": "auto"]
             if let mask = exported.mask { args["mask_path"] = mask.path; args["prompt"] = text + "。只修改遮罩区域，保留其余内容。" }
             if let guide = exported.guide { args["image_paths"] = [exported.base.path,guide.path]; args["prompt"] = (args["prompt"] as! String) + " 第二张为画笔绘制提示，按其颜色与形状修改第一张原图。" }
-            status.stringValue = onGenerate?(args) == true ? "修改要求已发送，结果将在对话中显示。" : "请等待会话连接就绪后重试。"
+            status.stringValue = onGenerate?(args, edit) ?? "请等待会话连接就绪后重试。"
         } catch { status.stringValue = error.localizedDescription }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -3405,13 +3543,19 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
     private var threadID: String?
     private var historyPreview: String?
     var activeThreadID: String? { threadID ?? startupThreadID }
-    private var isBusy = false
+    private var activeImageEdits: [ImageEditKey] = []
+    private var isBusy = false {
+        didSet { if !isBusy { activeImageEdits.removeAll() } }
+    }
     private var processingStartedAt: TimeInterval?
     private var processingTimer: Timer?
     private let composerHint = RoundedLabel("Enter 发送 · Shift + Enter 换行 · 仅在需要时请求执行权限", color: .tertiaryLabelColor, size: 11)
     private var isPaused = false
     private var resumeRequested = false
     private var isPresentingAPIKey = false
+    private var updateButton: NSButton?
+    private var latestUpdate: (version: String, build: Int, url: URL)?
+    private var updateState = "idle"
     private var apiSettingsSheet: NSWindow?
     private var apiSiteField: NSTextField?
     private var apiModelField: NSComboBox?
@@ -3458,9 +3602,8 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
     private weak var mainSplitView: NSSplitView?
     private var sidebarCollapsed = false
     private let headerProject = RoundedLabel("AI筑手", color: .labelColor, size: 16, weight: .semibold)
-    private let headerModel = RoundedLabel("", color: .secondaryLabelColor, size: 12)
     private weak var apiSettingsButton: NSButton?
-    private let inspectorModel = RoundedLabel("", color: .secondaryLabelColor, size: 11)
+    private let inspectorService = RoundedLabel("Responses API · 官方 App Server", color: .secondaryLabelColor, size: 11)
     private let statusLabel = RoundedLabel("● 未连接", color: .systemOrange, size: 12)
     private var questionCards: [String: UserQuestionCard] = [:]
     private let pendingQuestionsButton = NSButton(title: "待回答", target: nil, action: nil)
@@ -3754,6 +3897,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         historyStack.spacing = 2
         historyStack.translatesAutoresizingMaskIntoConstraints = false
         let historyScroll = NSScrollView()
+        historyScroll.scrollerStyle = .legacy
         historyScroll.drawsBackground = false
         historyScroll.hasVerticalScroller = true
         historyScroll.borderType = .noBorder
@@ -3766,7 +3910,17 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         historyScroll.translatesAutoresizingMaskIntoConstraints = false
         let historyFitsViewport = historyDocument.heightAnchor.constraint(equalTo: historyScroll.contentView.heightAnchor)
         historyFitsViewport.priority = .defaultLow
-        let stack = NSStackView(views: [brandRow, spacer(6), newTask, spacer(6), historyTitle, historyScroll])
+        let avatarView = IdenticonView(frame: NSRect(x: 0, y: 0, width: 30, height: 30))
+        avatarView.translatesAutoresizingMaskIntoConstraints = false
+        let updateButton = button("检查更新", action: #selector(checkUpdateClicked))
+        updateButton.translatesAutoresizingMaskIntoConstraints = false
+        self.updateButton = updateButton
+        let footer = NSView()
+        footer.translatesAutoresizingMaskIntoConstraints = false
+        footer.addSubview(avatarView)
+        footer.addSubview(updateButton)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.refreshDesktopUpdateInfo() }
+        let stack = NSStackView(views: [brandRow, spacer(6), newTask, spacer(6), historyTitle, historyScroll, footer])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.distribution = .fill
@@ -3783,10 +3937,17 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
             newTask.widthAnchor.constraint(equalTo: stack.widthAnchor),
             historyScroll.widthAnchor.constraint(equalTo: stack.widthAnchor),
             historyScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 160),
+            footer.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            avatarView.leadingAnchor.constraint(equalTo: footer.leadingAnchor),
+            avatarView.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
+            avatarView.widthAnchor.constraint(equalToConstant: 30),
+            avatarView.heightAnchor.constraint(equalToConstant: 30),
+            updateButton.trailingAnchor.constraint(equalTo: footer.trailingAnchor),
+            updateButton.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
             historyDocument.widthAnchor.constraint(equalTo: historyScroll.contentView.widthAnchor),
             historyFitsViewport,
             historyStack.leadingAnchor.constraint(equalTo: historyDocument.leadingAnchor),
-            historyStack.trailingAnchor.constraint(equalTo: historyDocument.trailingAnchor),
+            historyStack.trailingAnchor.constraint(equalTo: historyDocument.trailingAnchor, constant: -8),
             historyStack.topAnchor.constraint(equalTo: historyDocument.topAnchor),
             historyStack.bottomAnchor.constraint(lessThanOrEqualTo: historyDocument.bottomAnchor)
         ])
@@ -3798,26 +3959,13 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         let header = NSView()
         header.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(header)
-        let titleStack = NSStackView(views: [headerProject, headerModel])
-        titleStack.orientation = .vertical
-        titleStack.alignment = .width
-        titleStack.spacing = 3
-        titleStack.translatesAutoresizingMaskIntoConstraints = false
-        titleStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        titleStack.setContentHuggingPriority(.defaultLow, for: .horizontal)
         headerProject.maximumNumberOfLines = 1
         headerProject.cell?.wraps = false
         headerProject.cell?.isScrollable = false
         headerProject.cell?.usesSingleLineMode = true
         headerProject.lineBreakMode = .byTruncatingTail
         headerProject.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        headerModel.maximumNumberOfLines = 1
-        headerModel.cell?.wraps = false
-        headerModel.cell?.isScrollable = false
-        headerModel.cell?.usesSingleLineMode = true
-        headerModel.lineBreakMode = .byTruncatingTail
-        headerModel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        header.addSubview(titleStack)
+        header.addSubview(headerProject)
         collapsedSidebarButton.target = self
         collapsedSidebarButton.action = #selector(toggleSidebar)
         collapsedSidebarButton.image = NSImage(systemSymbolName: "sidebar.right", accessibilityDescription: "展开侧栏")
@@ -3828,8 +3976,6 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         collapsedSidebarButton.isHidden = true
         collapsedSidebarButton.translatesAutoresizingMaskIntoConstraints = false
         header.addSubview(collapsedSidebarButton)
-        headerProject.widthAnchor.constraint(equalTo: titleStack.widthAnchor).isActive = true
-        headerModel.widthAnchor.constraint(equalTo: titleStack.widthAnchor).isActive = true
         let settings = button("设置 API", action: #selector(editAPIKey))
         apiSettingsButton = settings
         settings.setContentHuggingPriority(.required, for: .horizontal)
@@ -3853,12 +3999,13 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
             collapsedSidebarButton.centerYAnchor.constraint(equalTo: header.centerYAnchor),
             collapsedSidebarButton.widthAnchor.constraint(equalToConstant: 28),
             collapsedSidebarButton.heightAnchor.constraint(equalToConstant: 28),
-            titleStack.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-            titleStack.trailingAnchor.constraint(equalTo: headerActions.leadingAnchor, constant: -20),
+            headerProject.heightAnchor.constraint(equalToConstant: 22),
+            headerProject.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+            headerProject.trailingAnchor.constraint(equalTo: headerActions.leadingAnchor, constant: -20),
             headerActions.trailingAnchor.constraint(equalTo: header.trailingAnchor),
             headerActions.centerYAnchor.constraint(equalTo: header.centerYAnchor)
         ])
-        headerTitleLeading = titleStack.leadingAnchor.constraint(equalTo: header.leadingAnchor)
+        headerTitleLeading = headerProject.leadingAnchor.constraint(equalTo: header.leadingAnchor)
         headerTitleLeading?.isActive = true
 
         chatScroll.hasVerticalScroller = true
@@ -4145,7 +4292,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         separator.boxType = .separator
         let activityTitle = RoundedLabel("执行记录", color: .secondaryLabelColor, size: 11, weight: .medium)
         let status = statusLabel
-        let stack = NSStackView(views: [title, inspectorModel, spacer(12), separator, spacer(8), activityTitle, status])
+        let stack = NSStackView(views: [title, inspectorService, spacer(12), separator, spacer(8), activityTitle, status])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 7
@@ -4207,19 +4354,31 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
             guard let self, let url = self.imageEditor.fileURL else { return }
             self.imagePreviewController.present(url,from: self.window)
         }
-        imageEditor.onGenerate = { [weak self] args in
-            guard let self, let data = try? JSONSerialization.data(withJSONObject: args,options: [.sortedKeys]),
-                  let json = String(data: data,encoding: .utf8), self.client.canSendTurn || self.isBusy else { return false }
-            let text = "[筑手图片编辑] 请立即调用 generate_image，严格使用以下参数（不要改动原图路径或遮罩）；若旧会话schema没有这些字段，把以下完整JSON字符串放入prompt参数，客户端会解析：\n" + json
-            let items: [JSON] = [["type": "text", "text": text]]
-            if self.isBusy { self.queuePendingDirection(items: items,displayText: "图片修改：" + (args["prompt"] as? String ?? ""),imageURLs: []) }
-            else {
-                self.appendUserSubmission(text: "图片修改：" + (args["prompt"] as? String ?? ""),imageURLs: [])
-                self.client.sendTurn(items,model: self.selectedModel)
-            }
-            return true
+        imageEditor.submissionStatus = { [weak self] edit in
+            self?.imageEditStatus(edit)
+        }
+        imageEditor.onGenerate = { [weak self] args, edit in
+            self?.submitImageEdit(args, edit: edit) ?? "会话已关闭。"
         }
         return view
+    }
+
+    private func imageEditStatus(_ edit: ImageEditKey) -> String? {
+        if activeImageEdits.contains(edit) { return "相同的图片修改正在处理，请等待本轮结束。" }
+        if pendingDirections.contains(where: { $0.edit == edit }) { return "相同的图片修改已在待发送队列中。" }
+        return nil
+    }
+
+    private func submitImageEdit(_ args: JSON, edit: ImageEditKey) -> String {
+        if let message = imageEditStatus(edit) { return message }
+        guard isBusy || client.canSendTurn,
+              let data = try? JSONSerialization.data(withJSONObject: args, options: [.sortedKeys]),
+              let json = String(data: data, encoding: .utf8) else { return "请等待会话连接就绪后重试。" }
+        let text = "[筑手图片编辑] 请立即调用 generate_image，严格使用以下参数（不要改动原图路径或遮罩）；若旧会话schema没有这些字段，把以下完整JSON字符串放入prompt参数，客户端会解析：\n" + json
+        let items: [JSON] = [["type": "text", "text": text]]
+        queuePendingDirection(items: items, displayText: "图片修改：" + edit.prompt, imageURLs: [], edit: edit)
+        if !isBusy { applyPendingDirection() }
+        return activeImageEdits.contains(edit) ? "修改要求已发送，结果将在对话中显示。" : "修改要求已加入待发送队列。"
     }
 
     private func showImageEditor(_ url: URL) {
@@ -4232,6 +4391,159 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         if let split = inspectorContainer?.superview as? NSSplitView {
             split.setPosition(max(540, split.bounds.width * 0.36), ofDividerAt: 1)
         }
+    }
+
+    private var currentDesktopBuild: Int {
+        Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 0
+    }
+
+    private var updateWorkDir: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("CodexGLM", isDirectory: true).appendingPathComponent("updates", isDirectory: true)
+        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        return base
+    }
+
+    @objc private func checkUpdateClicked() {
+        guard updateState == "idle" else { return }
+        guard let info = latestUpdate else {
+            refreshDesktopUpdateInfo()
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "发现新版本"
+        alert.informativeText = "检测到新版本 v\(info.version) · build\(info.build)（当前 build\(currentDesktopBuild)）。\n将自动下载并安装，完成后重启筑手。"
+        alert.addButton(withTitle: "更新")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        updateState = "downloading"
+        updateButton?.title = "下载 0%"
+        let task = URLSession.shared.downloadTask(with: info.url) { [weak self] tempURL, _, error in
+            guard let self else { return }
+            if let tempURL, error == nil {
+                do {
+                    let dest = self.updateWorkDir.appendingPathComponent("筑手-macOS-\(currentArchitecture)-v\(info.version)-build\(info.build).dmg")
+                    if FileManager.default.fileExists(atPath: dest.path) {
+                        try FileManager.default.removeItem(at: dest)
+                    }
+                    try FileManager.default.moveItem(at: tempURL, to: dest)
+                    DispatchQueue.main.async { self.installDesktopUpdate(dmgURL: dest) }
+                } catch {
+                    DispatchQueue.main.async { self.desktopUpdateFailed("下载保存失败：\(error.localizedDescription)") }
+                }
+            } else {
+                DispatchQueue.main.async { self.desktopUpdateFailed(error?.localizedDescription ?? "网络错误") }
+            }
+        }
+        task.resume()
+    }
+
+    private func refreshDesktopUpdateInfo() {
+        guard updateState == "idle" else { return }
+        updateState = "checking"
+        updateButton?.title = "检查更新…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let info = latestDesktopUpdate(currentBuild: self?.currentDesktopBuild ?? 0, architecture: currentArchitecture)
+            DispatchQueue.main.async {
+                guard let self, self.updateState == "checking" else { return }
+                self.latestUpdate = info
+                self.updateState = "idle"
+                if let info {
+                    self.updateButton?.title = "更新 v\(info.version)"
+                } else {
+                    self.updateButton?.title = "检查更新"
+                }
+            }
+        }
+    }
+
+    private func desktopUpdateFailed(_ message: String) {
+        updateState = "idle"
+        latestUpdate = nil
+        updateButton?.title = "检查更新"
+        let alert = NSAlert()
+        alert.messageText = "更新失败"
+        alert.informativeText = "无法完成更新：\(message)"
+        alert.addButton(withTitle: "好")
+        alert.runModal()
+    }
+
+    private func mountDiskImage(_ dmgURL: URL) -> URL? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+        process.arguments = ["attach", "-nobrowse", "-noauthroot", dmgURL.path]
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = Pipe()
+        do { try process.run() } catch { return nil }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { return nil }
+        let text = String(data: data, encoding: .utf8) ?? ""
+        for line in text.split(separator: "\n") {
+            if let mount = line.split(whereSeparator: { $0.isWhitespace }).first(where: { $0.hasPrefix("/Volumes/") }) {
+                return URL(fileURLWithPath: String(mount))
+            }
+        }
+        return nil
+    }
+
+    private func detachDiskImage(_ mount: URL) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+        process.arguments = ["detach", mount.path]
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+        try? process.run()
+        process.waitUntilExit()
+    }
+
+    private func installDesktopUpdate(dmgURL: URL) {
+        updateButton?.title = "安装中…"
+        let bundleURL = Bundle.main.bundleURL
+        guard bundleURL.pathExtension == "app", !bundleURL.path.hasPrefix("/Volumes/") else {
+            desktopUpdateFailed("请先把筑手拖进「应用程序」文件夹，再执行更新。")
+            return
+        }
+        guard let mount = mountDiskImage(dmgURL) else {
+            desktopUpdateFailed("无法挂载更新包。")
+            return
+        }
+        defer { detachDiskImage(mount) }
+        let staged = updateWorkDir.appendingPathComponent("staged-筑手.app")
+        do {
+            if FileManager.default.fileExists(atPath: staged.path) {
+                try FileManager.default.removeItem(at: staged)
+            }
+            try FileManager.default.copyItem(at: mount.appendingPathComponent("筑手.app"), to: staged)
+        } catch {
+            desktopUpdateFailed("复制新版本失败：\(error.localizedDescription)")
+            return
+        }
+        let script = updateWorkDir.appendingPathComponent("update.sh")
+        let oldPath = bundleURL.deletingLastPathComponent().appendingPathComponent("筑手-old.app").path
+        do {
+            try """
+            #!/bin/sh
+            while kill -0 "$1" 2>/dev/null; do sleep 0.5; done
+            mv "$2" "$4"
+            ditto "$3" "$2"
+            open "$2"
+            rm -rf "$4"
+            """.write(to: script, atomically: true, encoding: .utf8)
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = [script.path, String(ProcessInfo.processInfo.processIdentifier),
+                                 bundleURL.path, staged.path, oldPath]
+            process.standardOutput = Pipe()
+            process.standardError = Pipe()
+            try process.run()
+        } catch {
+            desktopUpdateFailed("启动更新脚本失败：\(error.localizedDescription)")
+            return
+        }
+        updateButton?.title = "重启中…"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { NSApp.terminate(nil) }
     }
 
     private func spacer(_ height: CGFloat) -> NSView {
@@ -4312,12 +4624,10 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
             customModels.append(selectedModel)
         }
         updateModelSelectorTitle()
-        headerModel.stringValue = "模型：\(selectedModel)"
-        inspectorModel.stringValue = "\(selectedModel)\nResponses API · 官方 App Server"
     }
 
     private func setHeaderTitle(_ title: String) {
-        headerProject.stringValue = title
+        headerProject.stringValue = title.components(separatedBy: .newlines).joined(separator: " ")
         headerProject.toolTip = nil
     }
 
@@ -4597,8 +4907,8 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         }
     }
 
-    private func queuePendingDirection(items: [JSON], displayText: String, imageURLs: [URL]) {
-        pendingDirections.append(PendingDirection(items: items, displayText: displayText, imageURLs: imageURLs))
+    private func queuePendingDirection(items: [JSON], displayText: String, imageURLs: [URL], edit: ImageEditKey? = nil) {
+        pendingDirections.append(PendingDirection(edit: edit, items: items, displayText: displayText, imageURLs: imageURLs))
         refreshPendingDirections()
     }
 
@@ -4669,6 +4979,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         }
         pendingDispatchToken = nil
         let pending = pendingDirections.removeFirst()
+        if let edit = pending.edit { activeImageEdits.append(edit) }
         appendUserSubmission(text: pending.displayText, imageURLs: pending.imageURLs)
         if isBusy {
             client.steerTurn(pending.items)
@@ -5381,7 +5692,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         row.alignment = role == "你" ? .trailing : .leading
         row.spacing = 5
         let name = RoundedLabel(role == "你" ? "你" : "AI筑手", color: role == "你" ? .systemBlue : .systemGreen, size: 12, weight: .medium)
-        let bubble = MessageBubble(role: role, text: text)
+        let bubble = MessageBubble(role: role, text: text, workspace: workspaceURL ?? (try? generalWorkspaceURL()))
         if role == "你" {
             if retryEnabled {
                 latestUserBubble?.setRetryEnabled(false)
@@ -5420,8 +5731,18 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
             guard let self else { return }
             switch result {
             case .success(let thread):
-                self.renderHistory(self.historyEntries(from: thread))
+                // Revert can return a thread without its earlier turns.
+                let rows = self.messagesStack.arrangedSubviews
+                if let bubble, let start = rows.firstIndex(where: { bubble.isDescendant(of: $0) }) {
+                    self.chatScroll.cancelScheduledScroll()
+                    for row in rows[start...] {
+                        self.removeConversationView(row, deferForHistory: false)
+                    }
+                } else {
+                    self.renderHistory(self.historyEntries(from: thread))
+                }
                 self.appendMessage(role: "你", text: text)
+                self.scrollChatToBottom(force: true)
                 self.client.sendTurn([["type": "text", "text": text]], model: self.selectedModel)
             case .failure(let error):
                 self.isBusy = false
@@ -5614,7 +5935,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         }
         guard let row = view as? NSStackView else { return nil }
         if let bubble = row.arrangedSubviews.compactMap({ $0 as? MessageBubble }).first {
-            return .message(role: bubble.role, text: bubble.label.stringValue)
+            return .message(role: bubble.role, text: bubble.role == "Agent" ? bubble.sourceText : bubble.label.stringValue)
         }
         if let image = row.arrangedSubviews.compactMap({ $0 as? GeneratedImageView }).first {
             return image.isUserImage ? .userImage(image.fileURL) : .viewedImage(image.fileURL)
@@ -5655,8 +5976,8 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         }
     }
 
-    private func removeConversationView(_ view: NSView) {
-        if let entry = historyEntry(from: view) {
+    private func removeConversationView(_ view: NSView, deferForHistory: Bool = true) {
+        if deferForHistory, let entry = historyEntry(from: view) {
             deferredHistoryEntries.append(entry)
         }
         if let row = view as? NSStackView,
@@ -6240,6 +6561,32 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         clearPendingDirection()
     }
 
+    func testImageEditQueue() {
+        client.testSetReady(true)
+        let source = SHA256.hash(data: Data("image".utf8))
+        let first = ImageEditKey(source: source, prompt: "去字", quality: "1K", marks: [])
+        let second = ImageEditKey(source: source, prompt: "去字", quality: "2K", marks: [])
+        let args: JSON = ["prompt": first.prompt, "image_paths": ["a.png"]]
+        _ = submitImageEdit(args, edit: first)
+        _ = submitImageEdit(["image_paths": ["b.png"]], edit: first)
+        precondition(isBusy && pendingDirections.isEmpty)
+        _ = submitImageEdit(args, edit: second)
+        _ = submitImageEdit(args, edit: second)
+        precondition(pendingDirections.count == 1 && pendingDirections.first?.edit == second)
+        client.testNotify("turn/completed", ["turn": ["status": "completed"]])
+        let deadline = Date().addingTimeInterval(3)
+        while !pendingDirections.isEmpty && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        precondition(pendingDirections.isEmpty && imageEditStatus(first) == nil)
+        precondition(activeImageEdits == [second])
+        _ = submitImageEdit(args, edit: second)
+        precondition(pendingDirections.isEmpty && client.testRequests.filter { $0.method == "turn/start" }.count == 2)
+        client.stop()
+        appServerDidCompleteTurn("failed")
+        precondition(imageEditStatus(second) == nil)
+    }
+
     func testPendingQueueUI() {
         appServerDidBeginTurn()
         for index in 0..<8 {
@@ -6272,6 +6619,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         precondition(headerProject.lineBreakMode == .byTruncatingTail)
         precondition(titleFrame.maxX <= settings.frame.minX - 11)
         precondition(titleFrame.height < 24)
+        precondition(abs(titleFrame.midY - settings.frame.midY) <= 2)
     }
 
     func testImagePreviewUI(fileURL: URL) {
@@ -6450,6 +6798,35 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         precondition(!bubbles[2].testRetryEnabled)
         appServerDidCompleteTurn("completed")
         precondition(bubbles[2].testRetryEnabled)
+    }
+
+    func testRetryPreservesEarlierMessages(revert: Bool) {
+        testAppendTranscriptMessages(130)
+        appendMessage(role: "Agent", text: "旧回复")
+        let earlier = messagesStack.arrangedSubviews[40]
+        let deferred = deferredHistoryEntries.count
+        let previous = latestUserBubble!
+        previous.testBeginEditing()
+        client.testSetReady(true)
+        client.testSetLastCompletedTurn(revert ? "last" : nil)
+        retryLatestMessage("继续", bubble: previous)
+        if revert { client.testCompleteRevert() } else { client.testCompleteRollback() }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        precondition(previous.superview == nil || !previous.isDescendant(of: messagesStack))
+        precondition(latestUserBubble?.label.stringValue == "继续")
+        precondition(earlier.isDescendant(of: messagesStack))
+        precondition(deferredHistoryEntries.count == deferred)
+        let clip = chatScroll.contentView
+        precondition(clip.bounds.minY > 100)
+        clip.scroll(to: NSPoint(x: 0, y: 50))
+        appServerDidReceiveAgentDelta("新回复")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        precondition(abs(clip.bounds.minY - 50) < 1)
+        loadOlderMessages()
+        precondition(deferredHistoryEntries.isEmpty)
+        precondition(!messagesStack.arrangedSubviews.contains { row in
+            ((row as? NSStackView)?.arrangedSubviews.last as? MessageBubble)?.sourceText == "旧回复"
+        })
     }
 
     func testRetryFailureRestoresUI() {
@@ -6763,6 +7140,95 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
 }
 
 // MARK: - Application entry
+
+// MARK: - Self update
+
+let updateFeedOrigin = "http://hs.wwszxc.tax:40115"
+let currentArchitecture: String = {
+    #if arch(arm64)
+    return "arm64"
+    #elseif arch(x86_64)
+    return "x86_64"
+    #else
+    return "unknown"
+    #endif
+}()
+
+func parseUpdateName(_ name: String, architecture: String) -> (version: String, build: Int)? {
+    let prefix = "筑手-macOS-\(architecture)-v"
+    guard name.hasPrefix(prefix), name.hasSuffix(".dmg"), name.count > prefix.count + ".dmg".count + 5 else { return nil }
+    let core = String(name.dropFirst(prefix.count).dropLast(".dmg".count))
+    guard let buildRange = core.range(of: "-build") else { return nil }
+    let version = String(core[core.startIndex..<buildRange.lowerBound])
+    let buildText = String(core[buildRange.upperBound...])
+    guard !buildText.isEmpty, buildText.allSatisfy(\.isNumber),
+          let build = Int(buildText),
+          version.split(separator: ".").count == 3,
+          version.split(separator: ".").allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }) else { return nil }
+    return (version, build)
+}
+
+func latestDesktopUpdate(currentBuild: Int, architecture: String) -> (version: String, build: Int, url: URL)? {
+    guard let url = URL(string: updateFeedOrigin + "/api/files") else { return nil }
+    var request = URLRequest(url: url)
+    request.setValue("application/json", forHTTPHeaderField: "Accept")
+    let semaphore = DispatchSemaphore(value: 0)
+    var payload: Data?
+    URLSession.shared.dataTask(with: request) { data, _, _ in
+        payload = data
+        semaphore.signal()
+    }.resume()
+    guard semaphore.wait(timeout: .now() + 25) == .success, let data = payload,
+          let files = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
+    var best: (version: String, build: Int, id: String)?
+    for file in files {
+        guard let name = file["name"] as? String, let id = file["id"] as? String,
+              let parsed = parseUpdateName(name, architecture: architecture), parsed.build > currentBuild else { continue }
+        if best == nil || parsed.build > best!.build { best = (parsed.version, parsed.build, id) }
+    }
+    guard let pick = best, let encoded = pick.id.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
+          let download = URL(string: updateFeedOrigin + "/api/files/\(encoded)/download") else { return nil }
+    return (pick.version, pick.build, download)
+}
+
+func avatarSeed() -> String {
+    let allowed = CharacterSet(charactersIn: "0123456789abcdef")
+    if let saved = UserDefaults.standard.string(forKey: "avatarSeed"), saved.count == 32,
+       saved.unicodeScalars.allSatisfy({ allowed.contains($0) }) {
+        return saved
+    }
+    let seed = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(32))
+    UserDefaults.standard.set(seed, forKey: "avatarSeed")
+    return seed
+}
+
+private func desktopColor(_ hex: String) -> NSColor {
+    var value: UInt64 = 0
+    Scanner(string: hex).scanHexInt64(&value)
+    return NSColor(red: CGFloat((value >> 16) & 0xFF) / 255, green: CGFloat((value >> 8) & 0xFF) / 255,
+                   blue: CGFloat(value & 0xFF) / 255, alpha: 1)
+}
+
+final class IdenticonView: NSView {
+    static let palette = ["5b8cff", "38bdf8", "34d399", "fbbf24", "f472b6", "a78bfa", "f87171"]
+
+    override var isFlipped: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let seed = avatarSeed()
+        let cell = bounds.width / 5
+        desktopColor(IdenticonView.palette[Int(seed.prefix(2), radix: 16)! % IdenticonView.palette.count]).setFill()
+        for row in 0..<5 {
+            for column in 0..<3 {
+                let start = seed.index(seed.startIndex, offsetBy: (row * 3 + column) * 2)
+                guard let value = Int(seed[start...].prefix(2), radix: 16), value % 2 == 1 else { continue }
+                for mirrored in [column, 4 - column] {
+                    NSRect(x: CGFloat(mirrored) * cell, y: CGFloat(row) * cell, width: cell, height: cell).fill()
+                }
+            }
+        }
+    }
+}
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var windowController: MainWindowController?

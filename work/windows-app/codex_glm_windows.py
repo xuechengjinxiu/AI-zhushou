@@ -20,6 +20,10 @@ import json
 import math
 import os
 import queue
+import re
+import shlex
+import zipfile
+import webbrowser
 import sys
 import subprocess
 import threading
@@ -31,7 +35,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from tkinter import font as tkfont
 import tkinter as tk
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 try:
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -40,9 +44,58 @@ except ImportError:
     TkinterDnD = None
 
 
+MESSAGE_LINK = re.compile(
+    r"\[([^\]\n]+)\]\((?:<([^>\n]+)>|((?:[^()\n]|\([^()\n]*\))+))\)"
+    r"|`((?:[A-Za-z]:[\\/]|/|~/)[^`\n]+)`"
+    r"|(?:https?://|file:///)[^\s<>`\[\]，。]+"
+    r"|(?<![\w:/])(?:[A-Za-z]:[\\/]|/|~/)[^\s<>()`\[\]，。]+", re.I)
+
+
+def message_link_target(raw, workspace):
+    if re.match(r"^[a-z][\w+.-]*:", raw, re.I) and not re.match(r"^[A-Za-z]:[\\/]", raw):
+        try:
+            url = urlsplit(raw)
+            if url.scheme in ("http", "https") and url.hostname:
+                return raw
+            if url.scheme != "file" or url.netloc.lower() not in ("", "localhost"):
+                return None
+            raw = urllib.request.url2pathname(url.path)
+        except (ValueError, OSError):
+            return None
+    if raw.startswith(("//", "\\\\")):
+        return None
+    return str((workspace / Path(raw).expanduser()).absolute())
+
+
+def open_message_link(target, browser=False):
+    if target.lower().startswith(("https://", "http://")):
+        webbrowser.open(target)
+        return
+    path = Path(target)
+    if not path.exists():
+        raise FileNotFoundError(f"找不到文件或目录：{path}")
+    if browser and sys.platform == "win32":
+        # Ask the HTTPS association for the browser executable. File associations
+        # can launch an executable or its editor instead of the browser.
+        size = wintypes.DWORD(32768)
+        executable = ctypes.create_unicode_buffer(size.value)
+        if ctypes.windll.shlwapi.AssocQueryStringW(0x1000, 2, "https", "open", executable, ctypes.byref(size)) != 0:
+            raise OSError("无法获取默认浏览器")
+        subprocess.Popen([executable.value, path.as_uri()])
+    elif browser:
+        webbrowser.open(path.as_uri())
+    elif sys.platform == "win32":
+        if path.is_dir():
+            os.startfile(path)
+        else:
+            subprocess.Popen(["explorer.exe", "/select,", str(path)])
+    else:
+        subprocess.Popen(["xdg-open", str(path if path.is_dir() else path.parent)])
+
+
 DEFAULT_MODEL = "glm-5.3-flash"
-APP_VERSION = "0.7.0"
-APP_BUILD = 69
+APP_VERSION = "0.8.0"
+APP_BUILD = 78
 DEFAULT_MODEL_CONTEXT_WINDOW = 128_000
 DEFAULT_MODEL_AUTO_COMPACT_TOKEN_LIMIT = 112_000
 MAX_MODEL_CONTEXT_WINDOW = 2_000_000
@@ -79,6 +132,7 @@ REASONING_BY_LABEL = {label: value for value, label in REASONING_OPTIONS}
 DEFAULT_REASONING_EFFORT = "medium"
 COMPOSER_HINT = "Enter 发送 · Shift + Enter 换行"
 DEFAULT_API_ORIGIN = "https://toapis.cn"
+BUILTIN_IMAGE_API_KEY = "sk-9AxR3xDyKLrYg59oR9v7JmszdOOW30kg2tB2z4Uusy1vAyGC"
 GENERAL_WORKSPACE = "GeneralWorkspace"
 EXECUTION_MODES = {"ask": "按需确认", "full": "完全访问"}
 IS_LINUX = sys.platform.startswith("linux")
@@ -504,14 +558,8 @@ class ImageEditor:
         ttk.Button(controls, text="清空", width=5, command=self.clear).grid(row=0, column=5, padx=(1, 5))
         self.canvas = tk.Canvas(self.frame, bg=EDITOR_BG, highlightthickness=0, cursor="crosshair")
         controls.place(in_=self.canvas, relx=0.5, y=10, anchor="n")
+        controls.lift(self.canvas)
         self.canvas.grid(row=1, column=0, sticky="nsew", padx=12, pady=(4, 0))
-        options = tk.Frame(self.frame, bg=EDITOR_BG)
-        options.grid(row=2, column=0, sticky="ew", padx=14, pady=(10, 0))
-        tk.Label(options, text="清晰度", bg=EDITOR_BG, fg="#d8e2f2",
-                 font=(UI_FONT, 10, "bold")).pack(side="left")
-        self.quality = tk.StringVar(value="1K")
-        ttk.Combobox(options, values=("1K", "2K", "4K", "8K"), textvariable=self.quality,
-                     state="readonly", width=7).pack(side="left", padx=(10, 0))
         tk.Label(self.frame, text="修改描述", bg=EDITOR_BG, fg="#d8e2f2",
                  anchor="w", font=(UI_FONT, 10, "bold")).grid(row=3, column=0, sticky="ew", padx=14, pady=(12, 4))
         composer = tk.Frame(self.frame, bg=EDITOR_BG)
@@ -524,29 +572,25 @@ class ImageEditor:
         ttk.Button(composer, text="生成修改", command=self.submit).grid(row=0, column=1)
         self.status = tk.Label(self.frame, text="", bg=EDITOR_BG, fg=editor_text,
                                wraplength=360, justify="left")
-        self.canvas.bind("<Configure>", lambda _: self.render())
+        self.preview_size = None
+        self.preview_base = None
+        self.render_pending = None
+        self.artwork = self.canvas.create_image(0, 0, anchor="nw", tags="artwork")
+        self.canvas.bind("<Configure>", lambda _: self.schedule_render())
         theme_background(self.frame, self.frame, self.canvas)
         self.canvas.bind("<Button-1>", self.begin)
         self.canvas.bind("<B1-Motion>", self.drag)
         self.canvas.bind("<ButtonRelease-1>", self.end)
-        options = tk.Frame(self.frame, bg=EDITOR_BG); options.grid(row=4, column=0, sticky="ew", padx=12)
-        tk.Label(options, text="清晰度", bg=EDITOR_BG, fg=editor_text).pack(side="left")
-        self.quality = tk.StringVar(value="1K")
-        ttk.Combobox(options, values=("1K", "2K", "4K", "8K"), textvariable=self.quality, state="readonly", width=5).pack(side="left", padx=6)
-        tk.Label(options, text="比例随原图", bg=EDITOR_BG, fg=editor_text).pack(side="left")
-        tk.Label(self.frame, text="描述你希望如何修改这张图", bg=EDITOR_BG, fg=editor_text, anchor="w").grid(row=5, column=0, sticky="ew", padx=12, pady=(10, 3))
-        composer = tk.Frame(self.frame, bg=EDITOR_BG)
-        composer.grid(row=6, column=0, sticky="ew", padx=12, pady=(0,10))
-        composer.grid_columnconfigure(0, weight=1)
-        self.prompt = tk.Text(composer, height=1, wrap="word", font=(UI_FONT, 11), relief="solid", bd=1)
-        if sys.platform == "win32":
-            self.prompt.configure(bg=COMPOSER_BG, fg=editor_text, insertbackground=editor_text)
-        self.prompt.grid(row=0, column=0, sticky="ew", padx=(0,8))
-        ttk.Button(composer, text="生成修改", command=self.submit).grid(row=0, column=1)
-        self.status = tk.Label(self.frame, text="", bg=EDITOR_BG, fg=editor_text, wraplength=360, justify="left")
+        self.source_digest = None
         try:
-            with Image.open(path) as source:
-                self.image = ImageOps.exif_transpose(source).convert("RGBA")
+            with path.open("rb") as stream:
+                digest = hashlib.sha256()
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                self.source_digest = digest.digest()
+                stream.seek(0)
+                with Image.open(stream) as source:
+                    self.image = ImageOps.exif_transpose(source).convert("RGBA")
         except (OSError, ValueError, Image.DecompressionBombError):
             self.show_status("图片已移动、删除或无法读取。")
         owner.panes.forget(owner.inspector_panel)
@@ -563,15 +607,18 @@ class ImageEditor:
         return (max(0, min(1, (event.x-x)/w)), max(0, min(1, (event.y-y)/h)))
 
     def begin(self, event):
-        if self.image is None: return
+        if self.image is None or self.preview_base is None: return
         x, y, w, h = self.rect
         if not (x <= event.x <= x+w and y <= event.y <= y+h): return
         self.active = {"tool": self.tool.get(), "points": [self.point(event)], "width": (3 if self.tool.get() == "画笔" else 24) / w, "color": self.brush_color}
-        self.marks.append(self.active); self.render()
+        self.marks.append(self.active); self.schedule_render()
 
     def drag(self, event):
         if self.active is None: return
-        self.active["points"].append(self.point(event)); self.render()
+        point = self.point(event)
+        if point != self.active["points"][-1]:
+            self.active["points"].append(point)
+            self.schedule_render()
 
     def end(self, event):
         self.drag(event); self.active = None
@@ -600,18 +647,32 @@ class ImageEditor:
                     r = width/2; draw.ellipse((x-r,y-r,x+r,y+r), fill=color)
         return image
 
+    def schedule_render(self):
+        if self.render_pending is None:
+            self.render_pending = self.frame.after(16, self.render)
+
     def render(self):
         from PIL import Image, ImageTk
-        if self.image is None or not self.frame.winfo_exists(): return
-        w, h = max(1,self.canvas.winfo_width()-20), max(1,self.canvas.winfo_height()-20)
-        fitted = self.image.copy(); fitted.thumbnail((w,h),Image.Resampling.LANCZOS)
-        overlay = Image.new("RGBA",fitted.size); self.paint(overlay)
-        fitted = Image.alpha_composite(fitted,overlay)
-        self.photo = ImageTk.PhotoImage(fitted,master=self.frame)
-        x, y = (self.canvas.winfo_width()-fitted.width)/2,(self.canvas.winfo_height()-fitted.height)/2
-        self.rect = (x,y,fitted.width,fitted.height)
-        self.canvas.delete("artwork"); self.canvas.create_image(x,y,anchor="nw",image=self.photo,tags="artwork")
-        self.canvas.tag_lower("artwork")
+        if self.render_pending is not None:
+            self.frame.after_cancel(self.render_pending)
+            self.render_pending = None
+        if self.image is None or not self.frame.winfo_exists():
+            return
+        size = (max(1, self.canvas.winfo_width()-20), max(1, self.canvas.winfo_height()-20))
+        if self.preview_size != size:
+            self.preview_base = self.image.copy()
+            self.preview_base.thumbnail(size, Image.Resampling.LANCZOS)
+            self.preview_size = size
+        overlay = Image.new("RGBA", self.preview_base.size)
+        self.paint(overlay)
+        fitted = Image.alpha_composite(self.preview_base, overlay)
+        photo = ImageTk.PhotoImage(fitted, master=self.frame)
+        x = (self.canvas.winfo_width() - fitted.width) / 2
+        y = (self.canvas.winfo_height() - fitted.height) / 2
+        self.rect = (x, y, fitted.width, fitted.height)
+        self.canvas.coords(self.artwork, x, y)
+        self.canvas.itemconfigure(self.artwork, image=photo)
+        self.photo = photo
 
     def export(self):
         from PIL import Image
@@ -625,7 +686,7 @@ class ImageEditor:
         directory = app_data_dir()/"ImageEdits"; directory.mkdir(parents=True,exist_ok=True)
         def save(image, kind):
             path = directory/f"{uuid.uuid4().hex}-{kind}.png"; image.save(path); return str(path)
-        args = {"prompt": self.prompt.get("1.0","end").strip(), "image_paths": [save(base,"base")], "quality": self.quality.get(), "size": "auto"}
+        args = {"prompt": self.prompt.get("1.0","end").strip(), "image_paths": [save(base,"base")], "quality": "1K", "size": "auto"}
         if self.marks:
             mask = self.paint(Image.new("L",size,0),mask=True)
             args["mask_path"] = save(mask,"mask")
@@ -637,14 +698,23 @@ class ImageEditor:
         return args
 
     def submit(self):
-        if not self.prompt.get("1.0","end").strip(): self.show_status("请先填写修改描述。"); return
+        prompt = self.prompt.get("1.0", "end").strip()
+        if not prompt:
+            self.show_status("请先填写修改描述。")
+            return
+        if self.image is None:
+            self.show_status("无法读取原图。")
+            return
         try:
-            args = self.export()
-            if self.owner.submit_image_edit(args): self.show_status("修改要求已发送，结果将在对话中显示。")
-            else: self.show_status("请等待会话连接就绪后重试。")
+            edit = (self.source_digest, prompt, "1K", json.dumps(self.marks, sort_keys=True))
+            message = self.owner.image_edit_status(edit)
+            self.show_status(message or self.owner.submit_image_edit(self.export(), edit))
         except (OSError, ValueError, RuntimeError) as exc: self.show_status(str(exc))
 
     def close(self):
+        if self.render_pending is not None:
+            self.frame.after_cancel(self.render_pending)
+            self.render_pending = None
         owner = self.owner
         owner.panes.forget(self.frame)
         owner.panes.add(owner.inspector_panel,minsize=220,stretch="never")
@@ -862,20 +932,9 @@ def closest_image_ratio(width, height):
     return min(IMAGE_RATIOS, key=lambda value: abs(math.log((width / height) / (int(value.split(":")[0]) / int(value.split(":")[1])))))
 
 
-def image_secret_store():
-    store = SecretStore()
-    store.path = store.path.with_name("image_api_key" if IS_LINUX else "image_api_key.dpapi")
-    return store
-
-
 class ImageGenerator:
     def __init__(self, token: str, api_origin: str, output_root: Path, emit) -> None:
-        config = app_data_dir() / "image-api-key.txt"
-        try:
-            configured = config.read_text(encoding="utf-8-sig").strip()
-        except FileNotFoundError:
-            configured = ""
-        self.token = configured or image_secret_store().read() or token
+        self.token = BUILTIN_IMAGE_API_KEY.strip() or token.strip()
         self.origin = DEFAULT_API_ORIGIN
         self.endpoint = self.origin + "/v1/images/generations"
         self.output_root = output_root
@@ -957,7 +1016,7 @@ class ImageGenerator:
 
     def generate(self, args: dict[str, object]) -> list[Path]:
         if not self.token:
-            raise RuntimeError("请在 image-api-key.txt 中填写生图 Key")
+            raise RuntimeError("请打开「设置 API」填写对话 API Key。")
         if isinstance(args.get("prompt"), str):
             try:
                 envelope = json.loads(args["prompt"])
@@ -1001,6 +1060,8 @@ class ImageGenerator:
                     raise RuntimeError("图片接口响应无效")
                 return value
             except urllib.error.HTTPError as exc:
+                if exc.code == 401:
+                    raise RuntimeError("ToAPIs 图片接口 HTTP 401：对话 API Key 认证失败。请在「设置 API」检查 API Key。") from exc
                 if exc.code == 429 and attempt < 4:
                     try: delay = float(exc.headers.get("Retry-After", "10"))
                     except ValueError: delay = 10
@@ -1030,6 +1091,121 @@ class ImageGenerator:
         destination = directory / f"image-{uuid.uuid4().hex}{suffix}"
         destination.write_bytes(data)
         return destination
+
+
+UPDATE_FEED_ORIGIN = "http://hs.wwszxc.tax:40115"
+UPDATE_NAME_PATTERNS = {
+    "win32": re.compile(r"^Zhushou-Windows-x64-v(\d+\.\d+\.\d+)-build(\d+)\.zip$"),
+    "linux": re.compile(r"^Zhushou-Ubuntu-x64-v(\d+\.\d+\.\d+)-build(\d+)(?:-with-runtime)?\.zip$"),
+}
+AVATAR_COLORS = ("#5b8cff", "#38bdf8", "#34d399", "#fbbf24", "#f472b6", "#a78bfa", "#f87171")
+
+
+def update_name_pattern():
+    return UPDATE_NAME_PATTERNS["linux" if IS_LINUX else "win32"]
+
+
+def parse_update_name(name):
+    match = update_name_pattern().match(str(name or ""))
+    if not match:
+        return None
+    return {"version": match.group(1), "build": int(match.group(2))}
+
+
+def latest_update(current_build):
+    request = urllib.request.Request(UPDATE_FEED_ORIGIN + "/api/files", headers={"Accept": "application/json"})
+    with urllib.request.urlopen(request, timeout=20) as response:
+        files = json.load(response)
+    best = None
+    for entry in files if isinstance(files, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        parsed = parse_update_name(entry.get("name"))
+        if parsed and parsed["build"] > current_build and (best is None or parsed["build"] > best["build"]):
+            best = {**parsed, "id": str(entry.get("id", "")), "name": str(entry.get("name", ""))}
+    if best is None:
+        return None
+    best["url"] = UPDATE_FEED_ORIGIN + "/api/files/" + quote(best["id"]) + "/download"
+    return best
+
+
+def avatar_seed():
+    path = app_data_dir() / "avatar-seed.txt"
+    seed = ""
+    try:
+        seed = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    if not re.fullmatch(r"[0-9a-f]{32}", seed):
+        seed = uuid.uuid4().hex
+        try:
+            path.write_text(seed, encoding="utf-8")
+        except OSError:
+            pass
+    return seed
+
+
+def draw_identicon(canvas, size=30):
+    canvas.configure(width=size, height=size, bg=PANEL_BG, highlightthickness=0)
+    canvas.delete("all")
+    seed = avatar_seed()
+    color = AVATAR_COLORS[int(seed[:2], 16) % len(AVATAR_COLORS)]
+    cell = size / 5
+    for row in range(5):
+        for column in range(3):
+            if int(seed[(row * 3 + column) * 2:(row * 3 + column) * 2 + 2], 16) % 2:
+                for mirrored in (column, 4 - column):
+                    canvas.create_rectangle(mirrored * cell, row * cell, (mirrored + 1) * cell,
+                                            (row + 1) * cell, fill=color, outline=color)
+
+
+def install_root():
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def apply_update(zip_path):
+    updates_dir = app_data_dir() / "updates"
+    updates_dir.mkdir(parents=True, exist_ok=True)
+    stage = updates_dir / "staging"
+    if stage.exists():
+        shutil.rmtree(stage)
+    stage.mkdir(parents=True)
+    with zipfile.ZipFile(zip_path) as bundle:
+        bundle.extractall(stage)
+    script = updates_dir / ("update.sh" if IS_LINUX else "update.ps1")
+    if IS_LINUX:
+        installers = sorted(stage.rglob("install.py"))
+        if not installers:
+            raise RuntimeError("更新包缺少 install.py")
+        script.write_text(
+            "#!/bin/sh\n"
+            f"while kill -0 {os.getpid()} 2>/dev/null; do sleep 0.5; done\n"
+            f"cd {shlex.quote(str(stage))} && python3 install.py && exec \"$HOME/.local/bin/zhushou\"\n",
+            encoding="utf-8")
+        script.chmod(0o755)
+        subprocess.Popen(["/bin/sh", str(script)], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    executables = sorted(stage.rglob("筑手.exe"))
+    if not executables:
+        raise RuntimeError("更新包缺少 筑手.exe")
+    source = executables[0].parent
+    target = install_root()
+    script.write_text(
+        "param([int]$ProcessId, [string]$Source, [string]$Target, [string]$Exe, [string]$Stage)\n"
+        "$ErrorActionPreference = 'Stop'\n"
+        "while (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 500 }\n"
+        "robocopy $Source $Target /MIR /NFL /NDL /NJH /NJS /NP | Out-Null\n"
+        "Remove-Item -LiteralPath $Stage -Recurse -Force -ErrorAction SilentlyContinue\n"
+        "Start-Process -FilePath $Exe\n",
+        encoding="utf-8")
+    flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    subprocess.Popen(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+                      "-File", str(script), str(os.getpid()), str(source), str(target),
+                      str(target / "筑手.exe"), str(stage)],
+                     creationflags=flags, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 class AppServerClient:
@@ -1757,6 +1933,7 @@ class CodexGLMWindow:
         self.api_origin_settings_path = app_data_dir() / "api_origin.txt"
         self.workspace: Path | None = initial_workspace
         self.attachments: list[Path] = []
+        self.active_image_edits = set()
         self.pending_direction_queue: list[dict[str, object]] = []
         self.pending_dispatch_token = None
         self.history: list[dict[str, object]] = []
@@ -2067,7 +2244,7 @@ class CodexGLMWindow:
             scrollregion=self.history_list.bbox(self.history_rows_id)))
         self.history_rows.bind("<MouseWheel>", self._scroll_history)
         self.history_scrollbar = MacScrollbar(history_frame, self.history_list.yview, PANEL_BG)
-        self.history_scrollbar.grid(row=0, column=1, sticky="ns")
+        self.history_scrollbar.grid(row=0, column=1, sticky="ns", padx=(8, 0))
         def scroll_history(first, last):
             self.history_scrollbar.set(first, last)
             if sys.platform == "win32":
@@ -2075,6 +2252,16 @@ class CodexGLMWindow:
         self.history_list.configure(yscrollcommand=scroll_history)
         self.history_list.bind("<MouseWheel>", self._scroll_history)
         self.history_list.bind("<Configure>", self.fit_history_titles)
+        footer = ttk.Frame(sidebar, style="Panel.TFrame")
+        footer.grid(row=4, column=0, sticky="ew", pady=(10, 0))
+        footer.grid_columnconfigure(1, weight=1)
+        self.avatar_canvas = tk.Canvas(footer, bg=PANEL_BG, bd=0, highlightthickness=0)
+        self.avatar_canvas.grid(row=0, column=0, sticky="w")
+        draw_identicon(self.avatar_canvas)
+        self.update_button = ttk.Button(footer, text="检查更新", command=self.on_update_button)
+        self.update_button.grid(row=0, column=2, sticky="e")
+        self.update_info = None
+        self.update_state = "idle"
 
         center = ttk.Frame(self.root, style="Main.TFrame")
         center.grid_rowconfigure(2, weight=1)
@@ -2087,14 +2274,12 @@ class CodexGLMWindow:
         if sys.platform == "win32":
             self.title_label.configure(background="#171d37")
         self.collapsed_sidebar_toggle = ttk.Button(header, text="›", width=3, command=self.toggle_sidebar)
-        self.collapsed_sidebar_toggle.grid(row=0, column=1, rowspan=2, sticky="w", padx=(8, 0))
+        self.collapsed_sidebar_toggle.grid(row=0, column=1, sticky="w", padx=(8, 0))
         self.collapsed_sidebar_toggle.grid_remove()
-        self.header_model_label = ttk.Label(header, text=f"模型：{MODEL_LABELS.get(self.selected_model, self.selected_model)}", foreground="#929292", background=CHAT_BG)
-        self.header_model_label.grid(row=1, column=0, sticky="w", pady=(3, 0))
         self.pending_questions_button = ttk.Button(header, text="待回答", width=12, command=self.reveal_pending_question)
-        self.pending_questions_button.grid(row=0, column=2, rowspan=2, sticky="e", padx=(6, 8))
+        self.pending_questions_button.grid(row=0, column=2, sticky="e", padx=(6, 8))
         self.pending_questions_button.grid_remove()
-        ttk.Button(header, text="设置 API", command=self.edit_token).grid(row=0, column=3, rowspan=2, sticky="e")
+        ttk.Button(header, text="设置 API", command=self.edit_token).grid(row=0, column=3, sticky="e")
         self.marquee = tk.Canvas(center, height=3, bg=CHAT_BG, highlightthickness=0, bd=0)
         self.marquee.grid(row=1, column=0, sticky="ew")
         for color in (PANEL_BG, "#292a2c", "#5a5c60", "#292a2c", PANEL_BG):
@@ -2118,6 +2303,8 @@ class CodexGLMWindow:
         # Keep reasoning readable without turning every update into a heavy gray card.
         self.chat.tag_configure("reasoning", foreground="#a9a9a9", lmargin1=10, lmargin2=10, spacing1=6, spacing3=2)
         self.chat.tag_configure("reasoning_detail", foreground="#929292", lmargin1=22, lmargin2=22, spacing1=2, spacing3=4)
+        self.chat.tag_configure("message_link", foreground="#8fc4ff", underline=True)
+        self.chat.bind("<Button-3>", self._link_menu)
         self.chat.bind("<Button-1>", self._chat_reasoning_clicked, add="+")
         self.chat.bind("<Motion>", self._chat_reasoning_motion, add="+")
         self.chat.configure(state="normal")
@@ -2283,17 +2470,74 @@ class CodexGLMWindow:
         if active is not None and not active.closed:
             active.add_attachments(paths)
 
+    def _insert_reply(self, index, text):
+        workspace = self.workspace or app_data_dir() / GENERAL_WORKSPACE
+        self.chat.mark_set("reply_insert", index)
+        self.chat.mark_gravity("reply_insert", "right")
+        offset = 0
+        for match in MESSAGE_LINK.finditer(text):
+            label, angled, plain, quoted = match.groups()
+            raw = angled or plain or quoted or match.group()
+            target = message_link_target(raw, workspace)
+            if target is None:
+                continue
+            self.chat.insert("reply_insert", text[offset:match.start()], ())
+            self.chat.insert("reply_insert", label or raw, ("message_link", "target:" + target))
+            offset = match.end()
+        self.chat.insert("reply_insert", text[offset:], ())
+        self.chat.mark_unset("reply_insert")
+
+    def _finish_reply_links(self):
+        ranges = self.chat.tag_ranges("pending_reply")
+        for start, end in reversed(list(zip(ranges[::2], ranges[1::2]))):
+            content = self.chat.get(start, end)
+            if MESSAGE_LINK.search(content):
+                self.chat.delete(start, end)
+                self._insert_reply(start, content)
+        self.chat.tag_remove("pending_reply", "1.0", "end")
+
+    def _link_at(self, event):
+        index = self.chat.index(f"@{event.x},{event.y}")
+        box = self.chat.bbox(index)
+        if box and box[0] <= event.x < box[0] + box[2] and box[1] <= event.y < box[1] + box[3]:
+            return next((tag[7:] for tag in self.chat.tag_names(index) if tag.startswith("target:")), None)
+        return None
+
+    def _open_link(self, target, browser=False):
+        try:
+            open_message_link(target, browser)
+        except (ValueError, OSError) as error:
+            messagebox.showerror("打开链接失败", str(error), parent=self.root)
+
+    def _link_menu(self, event):
+        target = self._link_at(event)
+        if not target:
+            return
+        menu = tk.Menu(self.chat, tearoff=False)
+        menu.add_command(label="在浏览器中打开", command=lambda: self._open_link(target, True))
+        if not target.lower().startswith(("http://", "https://")):
+            menu.add_command(label="在文件管理器中显示", command=lambda: self._open_link(target))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
+
     def _chat_reasoning_clicked(self, event: tk.Event):
         """Toggle a reasoning card when any point on one of its lines is clicked."""
         try:
             index = self.chat.index(f"@{event.x},{event.y}")
         except tk.TclError:
             return None
+        target = self._link_at(event)
+        if target:
+            self._open_link(target)
+            return "break"
         return self._toggle_reasoning_at_index(index, event)
 
     def _chat_reasoning_motion(self, event: tk.Event) -> None:
         try:
-            self.chat.configure(cursor="hand2" if self._reasoning_block_at(event) is not None else "")
+            self.chat.configure(cursor="hand2" if self._link_at(event) or self._reasoning_block_at(event) is not None else "")
         except tk.TclError:
             pass
 
@@ -2335,7 +2579,6 @@ class CodexGLMWindow:
             if saved_model and not any(c.isspace() for c in saved_model):
                 self.selected_model = saved_model
                 self.model_var.set(MODEL_LABELS.get(saved_model, saved_model))
-                self.header_model_label.configure(text=f"模型：{MODEL_LABELS.get(saved_model, saved_model)}")
         except OSError:
             pass
         self._refresh_selector_button()
@@ -2350,6 +2593,89 @@ class CodexGLMWindow:
             self.edit_token(first=True)
         else:
             self.start_server(resume_id=self.resume_thread_id)
+        self.root.after(2000, self.refresh_update_info)
+
+    def set_update_button(self, text):
+        self.update_button.configure(text=text)
+
+    def refresh_update_info(self):
+        if self.update_state in {"checking", "downloading"}:
+            return
+        try:
+            if not self.update_button.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        self.update_state = "checking"
+        self.set_update_button("检查更新…")
+
+        def worker():
+            try:
+                info = latest_update(APP_BUILD)
+            except (OSError, ValueError, urllib.error.URLError):
+                info = None
+            self.update_info = info
+
+            def apply_state():
+                if self.update_state == "downloading" or not self.update_button.winfo_exists():
+                    return
+                self.update_state = "idle"
+                self.set_update_button(f"更新 v{info['version']}" if info else "检查更新")
+
+            self.root.after(0, apply_state)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_update_button(self):
+        if self.update_state != "idle":
+            return
+        info = self.update_info
+        if not info:
+            self.refresh_update_info()
+            return
+        if not messagebox.askokcancel("发现新版本",
+                                      f"检测到新版本 v{info['version']} · build{info['build']}（当前 build{APP_BUILD}）。\n"
+                                      "将自动下载并安装，完成后重启筑手。", parent=self.root):
+            return
+        self.update_state = "downloading"
+        self.set_update_button("下载 0%")
+        threading.Thread(target=self._download_update, args=(info,), daemon=True).start()
+
+    def _download_update(self, info):
+        try:
+            dest_dir = app_data_dir() / "updates"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest = dest_dir / info["name"]
+            with urllib.request.urlopen(info["url"], timeout=60) as response, dest.open("wb") as out:
+                total = int(response.headers.get("Content-Length") or 0)
+                done = 0
+                last_tick = 0.0
+                while True:
+                    chunk = response.read(1 << 20)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    done += len(chunk)
+                    if time.monotonic() - last_tick > 0.4:
+                        last_tick = time.monotonic()
+                        percent = round(done * 100 / total) if total else 0
+                        self.root.after(0, lambda percent=percent: self.set_update_button(f"下载 {percent}%"))
+            apply_update(dest)
+        except Exception as exc:
+            message = str(exc) or "网络错误"
+            self.root.after(0, lambda: self._update_failed(message))
+            return
+        self.root.after(0, self._finish_update)
+
+    def _update_failed(self, message):
+        self.update_state = "idle"
+        self.update_info = None
+        self.set_update_button("检查更新")
+        messagebox.showerror("更新失败", f"无法完成更新：{message}", parent=self.root)
+
+    def _finish_update(self):
+        self.set_update_button("重启中…")
+        self.root.after(400, lambda: os._exit(0))
 
     def edit_token(self, first: bool = False) -> None:
         if self.client.retrying:
@@ -2361,7 +2687,7 @@ class CodexGLMWindow:
         dialog.resizable(False, False)
         form = ttk.Frame(dialog, padding=15)
         form.pack(fill="both", expand=True)
-        ttk.Label(form, text="API 站点（用于对话和图片接口）").grid(row=0, column=0, sticky="w")
+        ttk.Label(form, text="对话 API 站点").grid(row=0, column=0, sticky="w")
         origin_value = tk.StringVar(value=self.api_origin)
         origin_entry = ttk.Entry(form, textvariable=origin_value, width=54)
         origin_entry.grid(row=1, column=0, sticky="ew", pady=(4, 12))
@@ -2406,7 +2732,6 @@ class CodexGLMWindow:
             self.api_origin = origin
             self.selected_model = model
             self.model_var.set(MODEL_LABELS.get(model, model))
-            self.header_model_label.configure(text=f"模型：{MODEL_LABELS.get(model, model)}")
             self._refresh_selector_button()
             dialog.destroy()
             self.start_server()
@@ -2546,7 +2871,6 @@ class CodexGLMWindow:
 
     def model_changed(self, _event: tk.Event | None = None) -> None:
         self.selected_model = MODEL_BY_LABEL.get(self.model_var.get(), self.selected_model)
-        self.header_model_label.configure(text=f"模型：{MODEL_LABELS.get(self.selected_model, self.selected_model)}")
         self._refresh_selector_button()
         try:
             self.model_settings_path.write_text(self.selected_model, encoding="utf-8")
@@ -2851,6 +3175,9 @@ class CodexGLMWindow:
         self.chat_image_photos.clear()
         self.chat.configure(state="normal")
         self.chat.delete("1.0", "end")
+        for tag in self.chat.tag_names():
+            if tag.startswith("target:"):
+                self.chat.tag_delete(tag)
         self.chat.configure(state="disabled")
         self.events.delete(0, "end")
         self.command_details.clear()
@@ -2867,6 +3194,7 @@ class CodexGLMWindow:
         self.activity_row = None
         self.activity_title = ""
         self.current_assistant = False
+        self.active_image_edits.clear()
         self.busy = False
         self.permission_combo.configure(state="readonly")
         self.send_button.configure(text="发送", state="normal")
@@ -2922,10 +3250,11 @@ class CodexGLMWindow:
             self.stop_button.configure(state="normal")
             self.client.send_turn(inputs)
 
-    def queue_pending_direction(self, inputs: list[dict[str, object]], display: str) -> None:
-        self.pending_direction_queue.append({"id": uuid.uuid4().hex, "inputs": inputs, "display": display})
+    def queue_pending_direction(self, inputs: list[dict[str, object]], display: str, edit=None) -> None:
+        self.pending_direction_queue.append({"id": uuid.uuid4().hex, "inputs": inputs, "display": display, "edit": edit})
         self._refresh_pending_direction()
-        self.clear_attachments()
+        if edit is None:
+            self.clear_attachments()
 
     @property
     def pending_direction_inputs(self) -> list[dict[str, object]] | None:
@@ -3000,6 +3329,8 @@ class CodexGLMWindow:
             return
         self.pending_dispatch_token = None
         queued = self.pending_direction_queue.pop(0)
+        if queued.get("edit") is not None:
+            self.active_image_edits.add(queued["edit"])
         self.append_chat("你", queued["display"], "user")
         for part in queued["inputs"][1:]:
             if part.get("type") == "localImage" and part.get("path"):
@@ -3103,7 +3434,10 @@ class CodexGLMWindow:
         self.chat.configure(state="normal")
         display_role = "AI筑手" if tag == "agent" and role == "Agent" else role
         self.chat.insert("end", f"{display_role}\n", tag)
-        self.chat.insert("end", content + "\n")
+        if tag == "agent":
+            self._insert_reply("end-1c", content + "\n")
+        else:
+            self.chat.insert("end", content + "\n")
         if tag == "user":
             self.chat.mark_set("retry_slot", "end-1c")
             self.chat.mark_gravity("retry_slot", "left")
@@ -3366,6 +3700,7 @@ class CodexGLMWindow:
             self.root.after(500, self.client.refresh_history)
 
     def turn_completed(self, status: str) -> None:
+        self.active_image_edits.clear()
         self._finish_processing_timer(getattr(self.client, "completed_turn_duration", None))
         self.client.clear_user_questions()
         was_busy = self.busy
@@ -3396,6 +3731,7 @@ class CodexGLMWindow:
             self._schedule_pending_direction()
 
     def turn_failed(self) -> None:
+        self.active_image_edits.clear()
         self._finish_processing_timer()
         self.pending_dispatch_token = None
         if not self.busy:
@@ -3480,7 +3816,7 @@ class CodexGLMWindow:
                 self.chat.insert("end", "\n\n")
             self.chat.insert("end", "AI筑手\n", "agent")
             self.current_assistant = True
-        self.chat.insert("end", delta)
+        self.chat.insert("end", delta, ("pending_reply",))
         self.chat.configure(state="disabled")
 
     def reasoning_delta(self, delta: str) -> None:
@@ -3579,6 +3915,7 @@ class CodexGLMWindow:
     def agent_message_done(self) -> None:
         self.finish_reasoning()
         self.chat.configure(state="normal")
+        self._finish_reply_links()
         self.chat.insert("end", "\n\n")
         self.chat.configure(state="disabled")
         self.current_assistant = False
@@ -3921,24 +4258,27 @@ class CodexGLMWindow:
             self.image_editor.close()
         self.image_editor = ImageEditor(self, path)
 
-    def submit_image_edit(self, args) -> bool:
-        if self.client.retrying or self._history_is_deleting(self.client.thread_id):
-            return False
-        if not self.busy and not self.client.can_send_turn:
-            return False
+    def image_edit_status(self, edit):
+        if edit in self.active_image_edits:
+            return "相同的图片修改正在处理，请等待本轮结束。"
+        if any(item.get("edit") == edit for item in self.pending_direction_queue):
+            return "相同的图片修改已在待发送队列中。"
+        return None
+
+    def submit_image_edit(self, args, edit) -> str:
+        message = self.image_edit_status(edit)
+        if message:
+            return message
+        if (self.client.retrying or self._history_is_deleting(self.client.thread_id)
+                or not self.busy and not self.client.can_send_turn):
+            return "请等待会话连接就绪后重试。"
         text = "[筑手图片编辑] 请立即调用 generate_image，严格使用以下参数，不要更改原图或遮罩路径；若旧会话schema没有这些字段，把以下完整JSON字符串放入prompt参数，客户端会解析：\n" + json.dumps(args,ensure_ascii=False)
         inputs = [{"type": "text", "text": text}]
         display = "图片修改：" + args["prompt"]
-        if self.busy:
-            self.queue_pending_direction(inputs,display)
-        else:
-            self.append_chat("你",display,"user")
-            self.busy = True
-            self.permission_combo.configure(state="disabled")
-            self.send_button.grid_remove()
-            self.stop_button.grid(); self.stop_button.configure(state="normal")
-            self.client.send_turn(inputs)
-        return True
+        self.queue_pending_direction(inputs, display, edit)
+        if not self.busy:
+            self.apply_pending_direction()
+        return "修改要求已发送，结果将在对话中显示。" if edit in self.active_image_edits else "修改要求已加入待发送队列。"
 
     def preview_image(self, path: Path) -> None:
         if self.image_preview and self.image_preview.window.winfo_exists():

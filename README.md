@@ -1,10 +1,12 @@
 # Desktop Agent · 筑手
 
-面向建筑设计和日常项目工作的本地桌面 Agent。仓库包含 macOS 原生客户端、Windows 桌面客户端，以及早期 Python 桌面 / 网页原型。当前源码版本：macOS、Windows 与 Ubuntu **v0.7.0 · build69**。默认开发分支为 `main`。
+面向建筑设计和日常项目工作的本地桌面 Agent。仓库包含 macOS 原生客户端、Windows 桌面客户端，以及早期 Python 桌面 / 网页原型。当前源码版本：macOS **v0.8.0 · build78**，Windows 与 Ubuntu 共享客户端 **v0.8.0 · build78**。默认开发分支为 `main`。
 
 正式客户端通过内置 Codex App Server 与兼容 Responses API 的模型服务通信，可以读取附件、修改项目文件、运行本机工具、生成图片，并展示任务状态与执行记录。模型服务地址和 API Key 由每位使用者首次启动时自行配置。
 
 构建与发布请查阅 [三平台打包与发布手册](docs/PACKAGING.md)。后续维护任务从 [AGENTS.md](AGENTS.md) 进入。
+
+macOS 修复编辑并重发最后一问后无法上滑查看早先消息的问题。
 
 ## 功能
 
@@ -19,15 +21,23 @@
 
 模型选项还包括 `gpt-5.6-sol`、`gpt-6-astra` 和 `gpt-6.1-sol`，实际可用性取决于配置的 API 服务。CAD、3D 建模等任务需要电脑已安装对应软件或解析工具。
 
-macOS 和 Windows 界面采用贯穿历史栏、会话区和工作栏的深海军蓝背景，带靛蓝、青蓝光晕和细线角标。
+会话标题与「设置 API」按钮垂直居中对齐，头部隐藏模型名称。
+
+同一会话中，相同图片、描述、标注和清晰度的修改在处理或排队时只提交一次。
+
+macOS 和 Windows 界面采用贯穿历史栏、会话区和工作栏的深海军蓝背景，带靛蓝、青蓝光晕。
+
+## v0.8.0 侧栏头像与自动更新
+
+侧栏底部新增随机个人头像（按安装生成、保持不变）和更新按钮。客户端启动后向团队共享服务器 `http://hs.wwszxc.tax:40115` 的 `/api/files` 查询与当前平台匹配的最新安装包（Windows `Zhushou-Windows-x64-*.zip`、Ubuntu `Zhushou-Ubuntu-x64-*.zip`、macOS `筑手-macOS-<架构>-*.dmg`），build 号高于本机时按钮变为「更新 vX」。点击后确认，自动下载、替换并重启客户端：Windows 用独立 PowerShell 脚本在进程退出后 `robocopy /MIR` 覆盖并重启；Ubuntu 等待退出后重跑安装器；macOS 挂载 DMG 复制新 .app，由脚本替换后重新打开。服务器页面无需改动，发布新版本时把对应安装包上传到该页面即可。
 
 ## v0.7.0 图片生成与编辑
 
 默认安装 `zhushou-image` skill，使用 Gemini Nano Banana 3 Official，支持文生图、最多14张参考图的图生图，以及 PNG 遮罩局部修改。直接在会话描述需求并添加原图即可。默认1K；图生图按方向校正后的第一张原图匹配最接近的接口比例。
 
-点击原图或生成图，右侧工作记录切换为图片编辑区，提供「框选」「涂抹」「画笔」、撤销、清空、画笔颜色。框选/涂抹限定修改范围，画笔额外提供颜色或形状提示；填写修改描述并点「生成修改」。支持1K/2K/4K/8K，生成结果显示在会话中，可继续点击修改。未标注时修改整张图。「全屏查看」仍可查看大图。
+点击原图或生成图，右侧工作记录切换为图片编辑区，提供「框选」「涂抹」「画笔」、撤销、清空、画笔颜色。框选/涂抹限定修改范围，画笔额外提供颜色或形状提示；填写修改描述并点「生成修改」。编辑固定为 1K，生成结果显示在会话中，可继续点击修改。未标注时修改整张图。「全屏查看」仍可查看大图。
 
-生图服务独立使用 ToAPIs。生图 Key 从用户配置读取。macOS 修改 `~/Library/Application Support/CodexGLM/ImageAPI/api-settings.plist` 的 `apiKey`，Windows 修改 `%APPDATA%\CodexGLM\image-api-key.txt`，Ubuntu 在用户数据目录下使用同名文本文件。安装包不包含凭证。原图和遮罩会上传到接口，局部编辑会一起缩放至接口允许的像素预算，确保尺寸和方向一致；输出从接口支持的比例中选择，可能与原图像素尺寸不同。
+生图服务独立使用 ToAPIs，客户端内置可用的生图 Key，无需在「设置 API」中额外配置；macOS 仍会优先读取 `~/Library/Application Support/CodexGLM/ImageAPI/api-settings.plist` 的 `apiKey` 覆盖内置值。原图和遮罩会上传到接口，局部编辑会一起缩放至接口允许的像素预算，确保尺寸和方向一致；输出从接口支持的比例中选择，可能与原图像素尺寸不同。
 
 ## 目录
 
@@ -129,3 +139,5 @@ python -m unittest discover -s tests -v
 现有 `.github/workflows/build-windows.yml` 仅在 GitHub Actions 生效；仓库尚未提供 `.gitlab-ci.yml`，当前使用上述本机构建命令。
 
 Codex App Server 与 Code Mode Host 来自 [openai/codex](https://github.com/openai/codex)，其 Apache-2.0 许可证保留在仓库和分发包中。客户端项目自身未另行指定开源许可证。
+
+会话列表与滚动条之间增加留白。回复中的文件链接可单击定位，右键可选择浏览器或系统文件管理器。网页链接使用浏览器打开。

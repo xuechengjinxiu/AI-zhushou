@@ -14,14 +14,25 @@ class ImageProviderTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
-        with patch.object(app, 'image_secret_store') as store:
-            store.return_value.read.return_value = None
-            self.generator = app.ImageGenerator('test', 'https://example.invalid', self.root, lambda *_: None)
+        isolate = patch.object(app, 'app_data_dir', return_value=self.root)
+        isolate.start()
+        self.addCleanup(isolate.stop)
+        self.generator = app.ImageGenerator('test', app.DEFAULT_API_ORIGIN, self.root, lambda *_: None)
         self.uploads = []
         def upload(image):
             self.uploads.append(image.copy())
             return 'https://example.invalid/image.png'
         self.generator._upload_image = upload
+
+    def test_builtin_image_key_is_shared_across_sites(self):
+        def key(origin, token="chat-test"):
+            return app.ImageGenerator(token, origin, self.root, lambda *_: None).token
+        external = "https://example.invalid"
+        self.assertEqual(key(app.DEFAULT_API_ORIGIN + "/v1"), app.BUILTIN_IMAGE_API_KEY)
+        self.assertEqual(key(external), app.BUILTIN_IMAGE_API_KEY)
+        with patch.object(app, 'BUILTIN_IMAGE_API_KEY', ""):
+            self.assertEqual(key(app.DEFAULT_API_ORIGIN), "chat-test")
+            self.assertEqual(key(external), "chat-test")
 
     def test_auto_ratio_uses_exif_oriented_first_reference(self):
         source = self.root/'rotated.jpg'
