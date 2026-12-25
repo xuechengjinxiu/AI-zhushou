@@ -303,6 +303,10 @@ class DesktopLayoutTests(unittest.TestCase):
         self.assertEqual(app.parse_markdown_tables("| 只有表头 |\n| --- |\n"), [])
         self.assertEqual(app.parse_markdown_tables("普通文本\n|a|b|\n|---|---|"), [])
         self.assertEqual(app.markdown_table_cells(r"| a \| b | c |"), [r"a | b", "c"])
+        fenced = "好的，示例：\n\n```markdown\n| 排名 | 报价 |\n| --- | ---: |\n| 1 | 100 |\n```\n\n完成。"
+        self.assertEqual(app.strip_table_code_fences(fenced),
+                         "好的，示例：\n\n| 排名 | 报价 |\n| --- | ---: |\n| 1 | 100 |\n\n完成。")
+        self.assertEqual(app.strip_table_code_fences("```\nplain code\n```"), "```\nplain code\n```")
 
         root = app.tk.Tk()
         self.addCleanup(root.destroy)
@@ -339,6 +343,43 @@ class DesktopLayoutTests(unittest.TestCase):
         text_value = window.chat.get("1.0", "end-1c")
         self.assertIn("完成。", text_value)
         self.assertNotIn("| --- |", text_value)
+
+    def test_fenced_markdown_table_renders_without_fence_lines(self):
+        fenced = "```markdown\n| 姓名 | 城市 |\n| --- | --- |\n| 张三 | 北京 |\n```\n完成。"
+        root = app.tk.Tk()
+        self.addCleanup(root.destroy)
+        window = object.__new__(app.CodexGLMWindow)
+        window.chat = app.tk.Text(root)
+        window.chat.pack()
+        window.workspace = Path(".")
+        window._follow_output = Mock()
+        window.append_chat("Agent", fenced, "agent")
+        frames = [widget for widget in window.chat.winfo_children() if isinstance(widget, app.MarkdownTableFrame)]
+        self.assertEqual(len(frames), 1)
+        text_value = window.chat.get("1.0", "end-1c")
+        self.assertNotIn("```", text_value)
+        self.assertIn("完成。", text_value)
+
+    def test_inline_image_exposes_right_click_menu_with_save(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"APPDATA": folder}):
+            root = app.tk.Tk()
+            self.addCleanup(root.destroy)
+            window = object.__new__(app.CodexGLMWindow)
+            window.chat = app.tk.Text(root)
+            window.chat.pack()
+            window.image_buttons = []
+            window.chat_image_photos = []
+            window.inline_event = Mock()
+            window.root = root
+            source = Path(folder) / "shot.png"
+            Image.new("RGB", (32, 24), "#123456").save(source)
+            window.append_inline_image(source)
+            bound = [widget for widget in window.chat.winfo_children() if widget.bind("<Button-3>")]
+            self.assertTrue(bound)
+            menu = window._image_context_menu(source)
+            labels = [menu.entrycget(index, "label") for index in range(menu.index("end") + 1)]
+            self.assertEqual(labels, ["复制图片", "查看图片", "在文件管理器中显示", "另存为…"])
 
     def test_image_context_menu_copies_and_reveals(self):
         from PIL import Image

@@ -114,8 +114,8 @@ xvfb-run -a "$APP_DIR/.venv/bin/python" "$APP_DIR/self_test.py"
 
 在团队文件共享页面上传构建后的原始安装包，点击「开始上传」并等待文件出现在列表。客户端读取同站点的 `/api/files`，按平台、架构和文件名挑选高于本机 build 的最大值。版本号和 build 必须与包内源码一致，同批次各平台共用版本与 build。
 
-- macOS Apple Silicon 使用 `筑手-macOS-arm64-v0.8.3-build81.dmg`。
-- Windows x64 使用 `Zhushou-Windows-x64-v0.8.3-build81.zip`。ZIP 包含 EXE 与运行时，由 Windows 打包步骤生成。
+- macOS Apple Silicon 使用 `筑手-macOS-arm64-v0.8.4-build82.dmg`。
+- Windows x64 使用 `Zhushou-Windows-x64-v0.8.4-build82.zip`。ZIP 包含 EXE 与运行时，由 Windows 打包步骤生成。
 - 如需发布 Ubuntu，使用手册对应入口生成的 `Zhushou-Ubuntu-x64-v<VERSION>-build<BUILD>.zip`。
 
 保留上述命名规则，下一次发布递增 build。共享页上的「一键构建包」供源码构建使用，客户端识别的是上述运行安装包。校验文件可一并上传留存。

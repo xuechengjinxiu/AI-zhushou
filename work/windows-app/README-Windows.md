@@ -1,4 +1,4 @@
-当前发布：v0.8.3 · build81。内置生图skill、侧栏自动更新入口及右侧图片编辑功能的使用说明见 README-USER.txt；共享代码也用于Ubuntu。
+当前发布：v0.8.4 · build82。内置生图skill、侧栏自动更新入口及右侧图片编辑功能的使用说明见 README-USER.txt；共享代码也用于Ubuntu。
 
 # 筑手 Windows v0.6.0 · build61
 

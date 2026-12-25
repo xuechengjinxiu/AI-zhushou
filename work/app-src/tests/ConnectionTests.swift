@@ -389,6 +389,21 @@ func runConnectionTests() {
     precondition(renderedTableViews.count == 1)
     precondition(renderedTableViews[0].intrinsicContentSize.height > 60)
     print("PASS markdown pipe tables parse and render as native table views")
+    let fencedTable = "好的，示例：\n\n```markdown\n| 姓名 | 年龄 |\n| --- | --- |\n| 张三 | 28 |\n```\n\n渲染如下：\n\n| 姓名 | 城市 |\n| --- | --- |\n| 李四 | 上海 |\n"
+    let strippedTable = markdownTableFenceStripped(fencedTable)
+    precondition(!strippedTable.contains("```"))
+    precondition(markdownTables(in: strippedTable).count == 2)
+    precondition(markdownTableFenceStripped("```\nplain code\n```") == "```\nplain code\n```")
+    let fencedBubble = MessageBubble(role: "Agent", text: fencedTable)
+    precondition(fencedBubble.label.isHidden)
+    let fencedTableViews = fencedBubble.contentView!.subviews
+        .flatMap { ($0 as? NSStackView)?.arrangedSubviews ?? [] }
+        .compactMap { $0 as? MarkdownTableView }
+    precondition(fencedTableViews.count == 2)
+    let menuURL = URL(fileURLWithPath: "/tmp/筑手菜单测试.png")
+    let menuBubbleView = GeneratedImageView(fileURL: menuURL)
+    precondition(menuBubbleView.testContextMenuTitles() == ["复制图片", "另存为…", "查看图片", "在访达中显示"])
+    print("PASS fenced markdown tables render without stray fences and images expose context menus")
     let spacedAssistantBubble = MessageBubble(role: "Agent", text: "\n\n改配置，然后查任务状态\n\n")
     precondition(spacedAssistantBubble.label.stringValue == "改配置，然后查任务状态")
     precondition(spacedAssistantBubble.label.alignment == .left)

@@ -238,7 +238,86 @@ private final class ImageThumbnails {
     }
 }
 
-private func addImageThumbnail(_ url: URL, to stack: NSStackView, target: AnyObject, action: Selector) {
+/// Thumbnail that forwards right-clicks to a context menu supplied by its owner.
+private final class ThumbnailImageView: NSImageView {
+    var contextMenuProvider: (() -> NSMenu)?
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        if let menu = contextMenuProvider?() { return menu }
+        return super.menu(for: event)
+    }
+}
+
+/// Shared target and menu builder for image right-click actions in the chat.
+final class ImageContextMenuTarget: NSObject {
+    let url: URL
+    private let onView: (() -> Void)?
+    private let onCopy: ((URL) -> Bool)?
+
+    init(url: URL, onView: (() -> Void)? = nil, onCopy: ((URL) -> Bool)? = nil) {
+        self.url = url
+        self.onView = onView
+        self.onCopy = onCopy
+        super.init()
+    }
+
+    func menu() -> NSMenu {
+        let menu = NSMenu()
+        let copy = NSMenuItem(title: "复制图片", action: #selector(copyImage), keyEquivalent: "")
+        copy.target = self
+        menu.addItem(copy)
+        let save = NSMenuItem(title: "另存为…", action: #selector(saveImageAs), keyEquivalent: "")
+        save.target = self
+        menu.addItem(save)
+        if onView != nil {
+            let view = NSMenuItem(title: "查看图片", action: #selector(viewImage), keyEquivalent: "")
+            view.target = self
+            menu.addItem(view)
+        }
+        let reveal = NSMenuItem(title: "在访达中显示", action: #selector(revealImage), keyEquivalent: "")
+        reveal.target = self
+        menu.addItem(reveal)
+        return menu
+    }
+
+    @objc func copyImage() {
+        if onCopy?(url) == true { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        if let image = NSImage(contentsOf: url), pasteboard.writeObjects([image]) { return }
+        if let data = try? Data(contentsOf: url) {
+            pasteboard.setData(data, forType: .png)
+        }
+    }
+
+    @objc func viewImage() { onView?() }
+
+    @objc func revealImage() {
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    @objc func saveImageAs() {
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = url.lastPathComponent
+        panel.begin { response in
+            guard response == .OK, let target = panel.url, target != self.url else { return }
+            do {
+                if FileManager.default.fileExists(atPath: target.path) {
+                    try FileManager.default.removeItem(at: target)
+                }
+                try FileManager.default.copyItem(at: self.url, to: target)
+            } catch {
+                let alert = NSAlert(error: error)
+                alert.messageText = "保存图片失败"
+                alert.runModal()
+            }
+        }
+    }
+}
+
+private func addImageThumbnail(_ url: URL, to stack: NSStackView, target: AnyObject, action: Selector,
+                               menuProvider: (() -> NSMenu)? = nil) {
     let thumbnailer = ImageThumbnails.shared
     func showMissingImage(in stack: NSStackView) {
         let missing = NSTextField(wrappingLabelWithString: "图片文件已失效，无法恢复原图：" + url.lastPathComponent)
@@ -254,7 +333,8 @@ private func addImageThumbnail(_ url: URL, to stack: NSStackView, target: AnyObj
         return
     }
 
-    let imageView = NSImageView()
+    let imageView = ThumbnailImageView()
+    imageView.contextMenuProvider = menuProvider
     imageView.imageScaling = .scaleProportionallyUpOrDown
     imageView.imageFrameStyle = .none
     imageView.toolTip = url.path
@@ -2137,18 +2217,45 @@ func markdownTables(in text: String) -> [MarkdownTable] {
     return tables
 }
 
+/// Drop ``` fences that only wrap a Markdown table so the table itself renders
+/// instead of leaving stray fence lines in the conversation.
+func markdownTableFenceStripped(_ text: String) -> String {
+    let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+    var result: [String] = []
+    var index = 0
+    while index < lines.count {
+        let trimmed = lines[index].trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("```") {
+            var close = index + 1
+            while close < lines.count, !lines[close].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                close += 1
+            }
+            let innerEnd = close < lines.count ? close : lines.count
+            let inner = lines[(index + 1)..<innerEnd].joined(separator: "\n")
+            if !markdownTables(in: inner).isEmpty {
+                result.append(contentsOf: lines[(index + 1)..<innerEnd])
+                index = close < lines.count ? close + 1 : innerEnd
+                continue
+            }
+        }
+        result.append(lines[index])
+        index += 1
+    }
+    return result.joined(separator: "\n")
+}
+
 /// Rendered Markdown table: header, separator-free body, thin grid lines.
 final class MarkdownTableView: NSView {
-    static let fontSize: CGFloat = 12.5
+    static let fontSize: CGFloat = 13
 
     let table: MarkdownTable
     private var widths: [CGFloat] = []
 
     private static let headerColor = NSColor(calibratedRed: 0.80, green: 0.86, blue: 0.96, alpha: 1)
     private static let bodyColor = NSColor.labelColor
-    private static let gridColor = NSColor(calibratedWhite: 0.32, alpha: 1)
+    private static let gridColor = NSColor(calibratedWhite: 0.40, alpha: 1)
     private static let bandColor = NSColor(calibratedWhite: 1, alpha: 0.04)
-    private static let padding: CGFloat = 9
+    private static let padding: CGFloat = 10
     private static let rowHeight: CGFloat = 26
 
     init(table: MarkdownTable) {
@@ -2176,11 +2283,12 @@ final class MarkdownTableView: NSView {
             }
         }
         let total = widths.reduce(0, +) + MarkdownTableView.padding * 2 * CGFloat(widths.count)
-        let limit = max(240, min(690, window?.contentView?.bounds.width ?? 690))
-        if total > limit {
-            let scale = (limit - MarkdownTableView.padding * 2 * CGFloat(widths.count)) / total
-            widths = widths.map { max(46, $0 * scale) }
-        }
+        let available = bounds.width > 240
+            ? min(690, bounds.width)
+            : max(240, min(690, window?.contentView?.bounds.width ?? 690))
+        let chrome = MarkdownTableView.padding * 2 * CGFloat(widths.count)
+        let scale = max(0.2, (available - chrome) / max(1, total - MarkdownTableView.padding * 2 * CGFloat(widths.count)))
+        widths = widths.map { max(44, $0 * scale) }
         self.widths = widths
     }
 
@@ -2202,13 +2310,14 @@ final class MarkdownTableView: NSView {
         let boldFont = NSFont.boldSystemFont(ofSize: MarkdownTableView.fontSize)
         let grid = MarkdownTableView.gridColor
         let rowHeight = MarkdownTableView.rowHeight
+        let tableWidth = widths.reduce(0, +)
         var y = bounds.maxY
 
         func drawRow(_ cells: [String], header: Bool) {
             let height = rowHeight
             if header {
                 NSColor(calibratedWhite: 1, alpha: 0.06).setFill()
-                NSBezierPath(rect: NSRect(x: 0, y: y - height, width: bounds.width, height: height)).fill()
+                NSBezierPath(rect: NSRect(x: 0, y: y - height, width: tableWidth, height: height)).fill()
             }
             var x: CGFloat = 0
             for (column, width) in widths.enumerated() {
@@ -2243,10 +2352,15 @@ final class MarkdownTableView: NSView {
         for (index, row) in table.rows.enumerated() {
             if index % 2 == 1 {
                 NSColor(calibratedWhite: 1, alpha: 0.03).setFill()
-                NSBezierPath(rect: NSRect(x: 0, y: y - rowHeight, width: bounds.width, height: rowHeight)).fill()
+                NSBezierPath(rect: NSRect(x: 0, y: y - rowHeight, width: tableWidth, height: rowHeight)).fill()
             }
             drawRow(row, header: false)
         }
+        let totalHeight = bounds.maxY - y
+        grid.setStroke()
+        let frame = NSBezierPath(rect: NSRect(x: 0.5, y: y + 0.5, width: tableWidth - 1, height: totalHeight - 1))
+        frame.lineWidth = 1
+        frame.stroke()
     }
 }
 
@@ -2389,9 +2503,10 @@ final class MessageBubble: NSBox {
 
     private func renderLinks() {
         guard let font = label.font else { return }
-        let tables = markdownTables(in: sourceText)
+        let display = markdownTableFenceStripped(sourceText)
+        let tables = markdownTables(in: display)
         if !tables.isEmpty {
-            renderTableBlocks(tables)
+            renderTableBlocks(tables, source: display)
             return
         }
         guard let body = MessageLinkView.render(sourceText, workspace: linkWorkspace, font: font) else { return }
@@ -2417,13 +2532,13 @@ final class MessageBubble: NSBox {
         view.textStorage?.setAttributedString(body)
     }
 
-    private func renderTableBlocks(_ tables: [MarkdownTable]) {
+    private func renderTableBlocks(_ tables: [MarkdownTable], source: String) {
         linkedView?.removeFromSuperview()
         linkedView = nil
         removeTableViews()
-        var last = sourceText.startIndex
+        var last = source.startIndex
         for table in tables {
-            let segment = String(sourceText[last..<table.range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let segment = String(source[last..<table.range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
             if !segment.isEmpty {
                 let view = RoundedLabel(segment, color: .labelColor, size: 14)
                 view.alignment = .left
@@ -2434,9 +2549,9 @@ final class MessageBubble: NSBox {
             root.addArrangedSubview(tableView)
             tableView.widthAnchor.constraint(lessThanOrEqualTo: root.widthAnchor).isActive = true
             tableViews.append(tableView)
-            last = table.range.upperBound
+            last = min(table.range.upperBound, source.endIndex)
         }
-        let tail = String(sourceText[last...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let tail = String(source[last...]).trimmingCharacters(in: .whitespacesAndNewlines)
         if !tail.isEmpty {
             let view = RoundedLabel(tail, color: .labelColor, size: 14)
             view.alignment = .left
@@ -2742,7 +2857,10 @@ final class ActivityRow: NSBox {
         if let detailLabel { stack.addArrangedSubview(detailLabel) }
         if let imageURL {
             stack.alignment = .centerX
-            addImageThumbnail(imageURL, to: stack, target: self, action: #selector(viewImage))
+            let menuTarget = ImageContextMenuTarget(url: imageURL,
+                                                    onView: { [weak self] in self?.viewImage() })
+            addImageThumbnail(imageURL, to: stack, target: self, action: #selector(viewImage),
+                              menuProvider: { [weak menuTarget] in menuTarget?.menu() ?? NSMenu() })
         }
         contentView!.addSubview(stack)
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -3185,6 +3303,7 @@ final class GeneratedImageView: NSBox {
     var onCopyImage: ((URL) -> Bool)?
     fileprivate let fileURL: URL
     let isUserImage: Bool
+    private var imageMenuTarget: ImageContextMenuTarget!
 
     init(fileURL: URL, isUserImage: Bool = false) {
         self.fileURL = fileURL
@@ -3213,7 +3332,12 @@ final class GeneratedImageView: NSBox {
             stack.topAnchor.constraint(equalTo: contentView!.topAnchor),
             stack.bottomAnchor.constraint(equalTo: contentView!.bottomAnchor)
         ])
-        addImageThumbnail(fileURL, to: stack, target: self, action: #selector(viewImage))
+        let menuTarget = ImageContextMenuTarget(url: fileURL,
+                                                onView: { [weak self] in self?.viewImage() },
+                                                onCopy: { [weak self] url in self?.onCopyImage?(url) ?? false })
+        imageMenuTarget = menuTarget
+        addImageThumbnail(fileURL, to: stack, target: self, action: #selector(viewImage),
+                          menuProvider: { [weak menuTarget] in menuTarget?.menu() ?? NSMenu() })
         setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         setContentHuggingPriority(.defaultLow, for: .horizontal)
     }
@@ -3223,58 +3347,15 @@ final class GeneratedImageView: NSBox {
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
-        let menu = NSMenu()
-        let copy = NSMenuItem(title: "复制图片", action: #selector(copyImage), keyEquivalent: "")
-        copy.target = self
-        menu.addItem(copy)
-        let view = NSMenuItem(title: "查看图片", action: #selector(viewImage), keyEquivalent: "")
-        view.target = self
-        menu.addItem(view)
-        let reveal = NSMenuItem(title: "在访达中显示", action: #selector(revealImage), keyEquivalent: "")
-        reveal.target = self
-        menu.addItem(reveal)
-        let save = NSMenuItem(title: "另存为…", action: #selector(saveImageAs), keyEquivalent: "")
-        save.target = self
-        menu.addItem(save)
-        return menu
-    }
-
-    @objc private func copyImage() {
-        if onCopyImage?(fileURL) == true { return }
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        if let image = NSImage(contentsOf: fileURL), pasteboard.writeObjects([image]) { return }
-        if let data = try? Data(contentsOf: fileURL) {
-            pasteboard.setData(data, forType: .png)
-        }
-    }
-
-    @objc private func revealImage() {
-        NSWorkspace.shared.activateFileViewerSelecting([fileURL])
-    }
-
-    @objc private func saveImageAs() {
-        let panel = NSSavePanel()
-        panel.canCreateDirectories = true
-        panel.nameFieldStringValue = fileURL.lastPathComponent
-        panel.begin { response in
-            guard response == .OK, let target = panel.url, target != self.fileURL else { return }
-            do {
-                if FileManager.default.fileExists(atPath: target.path) {
-                    try FileManager.default.removeItem(at: target)
-                }
-                try FileManager.default.copyItem(at: self.fileURL, to: target)
-            } catch {
-                let alert = NSAlert(error: error)
-                alert.messageText = "保存图片失败"
-                alert.runModal()
-            }
-        }
+        imageMenuTarget?.menu()
     }
 
     #if CONNECTION_TESTS
     func testClickImage() { viewImage() }
-    func testCopyImage() { copyImage() }
+    func testCopyImage() { imageMenuTarget?.copyImage() }
+    func testContextMenuTitles() -> [String] {
+        (imageMenuTarget?.menu().items ?? []).map(\.title)
+    }
     #endif
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }

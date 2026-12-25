@@ -172,6 +172,26 @@ def parse_markdown_tables(text: str) -> list[dict]:
         position = end
     return tables
 
+def strip_table_code_fences(text: str) -> str:
+    """Drop ``` fences that only wrap a Markdown table so the table renders."""
+    lines = text.split("\n")
+    result: list[str] = []
+    index = 0
+    while index < len(lines):
+        if lines[index].strip().startswith("```"):
+            close = index + 1
+            while close < len(lines) and not lines[close].strip().startswith("```"):
+                close += 1
+            inner_end = close if close < len(lines) else len(lines)
+            inner = lines[index + 1:inner_end]
+            if parse_markdown_tables("\n".join(inner)):
+                result.extend(inner)
+                index = close + 1 if close < len(lines) else inner_end
+                continue
+        result.append(lines[index])
+        index += 1
+    return "\n".join(result)
+
 
 def copy_image_to_clipboard(image) -> bool:
     """Put an image on the Windows clipboard as CF_DIB so any target can paste it."""
@@ -204,8 +224,8 @@ def reveal_in_file_manager(path: Path) -> None:
 
 
 DEFAULT_MODEL = "glm-5.3-flash"
-APP_VERSION = "0.8.3"
-APP_BUILD = 81
+APP_VERSION = "0.8.4"
+APP_BUILD = 82
 DEFAULT_MODEL_CONTEXT_WINDOW = 128_000
 DEFAULT_MODEL_AUTO_COMPACT_TOKEN_LIMIT = 112_000
 MAX_MODEL_CONTEXT_WINDOW = 2_000_000
@@ -2664,9 +2684,10 @@ class CodexGLMWindow:
         ranges = self.chat.tag_ranges("pending_reply")
         for start, end in reversed(list(zip(ranges[::2], ranges[1::2]))):
             content = self.chat.get(start, end)
-            if parse_markdown_tables(content):
+            stripped = strip_table_code_fences(content)
+            if parse_markdown_tables(stripped):
                 self.chat.delete(start, end)
-                self._insert_reply_tables(start, content)
+                self._insert_reply_tables(start, stripped)
                 continue
             if MESSAGE_LINK.search(content):
                 self.chat.delete(start, end)
@@ -3647,8 +3668,9 @@ class CodexGLMWindow:
         display_role = "AI筑手" if tag == "agent" and role == "Agent" else role
         self.chat.insert("end", f"{display_role}\n", tag)
         if tag == "agent":
-            if parse_markdown_tables(content):
-                self._insert_reply_tables("end-1c", content + "\n")
+            stripped = strip_table_code_fences(content)
+            if parse_markdown_tables(stripped):
+                self._insert_reply_tables("end-1c", stripped + "\n")
             else:
                 self._insert_reply("end-1c", content + "\n")
         else:
@@ -4450,6 +4472,7 @@ class CodexGLMWindow:
         except (OSError, ValueError, Exception):
             button = tk.Button(self.chat, text="查看图片", command=lambda: self.show_image(path),
                                bg="#333333", fg="#dddddd", relief="flat")
+            button.bind("<Button-3>", lambda _event, value=path: self.image_context_menu(_event, value))
             self.image_buttons.append(button)
             self.chat.configure(state="normal")
             self.chat.window_create("end", window=button, padx=8, pady=4)
@@ -4471,16 +4494,20 @@ class CodexGLMWindow:
         self.chat.configure(state="disabled")
 
     def image_context_menu(self, event, path: Path) -> None:
+        menu = self._image_context_menu(path)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _image_context_menu(self, path: Path) -> tk.Menu:
         menu = tk.Menu(self.chat, tearoff=False, bg=MENU_BG, fg="#eeeeee",
                        activebackground="#3b3b3b", activeforeground="#ffffff")
         menu.add_command(label="复制图片", command=lambda: self.copy_image_file(path))
         menu.add_command(label="查看图片", command=lambda: self.show_image(path))
         menu.add_command(label="在文件管理器中显示", command=lambda: reveal_in_file_manager(path))
         menu.add_command(label="另存为…", command=lambda: self.save_image_file_as(path))
-        try:
-            menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            menu.grab_release()
+        return menu
 
     def copy_image_file(self, path: Path) -> None:
         if copy_image_file_to_clipboard(path):
