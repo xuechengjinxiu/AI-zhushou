@@ -1,8 +1,0 @@
-{
-  "name": "ai-daily-web",
-  "private": true,
-  "version": "0.1.0",
-  "dependencies": {
-    "lucide": "^0.468.0"
-  }
-}

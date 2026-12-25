@@ -75,6 +75,12 @@ class ImageProviderTests(unittest.TestCase):
         self.generator._download = lambda value: self.root/value
         self.assertEqual(self.generator.generate({'prompt':'House'}),[self.root/'a',self.root/'b'])
 
+    def test_tool_output_never_returns_local_image_content(self):
+        content = app.image_generation_tool_content([self.root/'first.jpg', self.root/'second.jpg'])
+        self.assertEqual([item['type'] for item in content], ['inputText', 'inputText'])
+        self.assertNotIn('imageUrl', content[0])
+        self.assertIn(str(self.root/'first.jpg'), content[0]['text'])
+
     def test_old_conversation_can_pass_edit_envelope_in_prompt(self):
         import json
         source = self.root/'base.png'; Image.new('RGB',(768,512)).save(source)

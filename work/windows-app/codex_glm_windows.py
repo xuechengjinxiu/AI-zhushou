@@ -93,9 +93,119 @@ def open_message_link(target, browser=False):
         subprocess.Popen(["xdg-open", str(path if path.is_dir() else path.parent)])
 
 
+def markdown_table_cells(line: str) -> list[str]:
+    """Split one Markdown table row into cells, honouring backslash-escaped pipes."""
+    cells: list[str] = []
+    current = ""
+    escaped = False
+    for character in line:
+        if escaped:
+            current += character
+            escaped = False
+            continue
+        if character == "\\":
+            escaped = True
+            continue
+        if character == "|":
+            cells.append(current.strip())
+            current = ""
+            continue
+        current += character
+    if escaped:
+        current += "\\"
+    cells.append(current.strip())
+    if len(cells) > 1:
+        cells.pop(0)
+    if len(cells) > 1 and not cells[-1]:
+        cells.pop()
+    return cells
+
+
+def _is_markdown_table_row(line: str) -> bool:
+    return "|" in line and bool(markdown_table_cells(line))
+
+
+def _markdown_separator_cells(line: str) -> list[str] | None:
+    cells = markdown_table_cells(line)
+    if not cells:
+        return None
+    for cell in cells:
+        if not cell or not all(character in "-:" for character in cell):
+            return None
+    return cells
+
+
+def parse_markdown_tables(text: str) -> list[dict]:
+    """Parse pipe-style Markdown tables; each needs a separator and one body row."""
+    tables: list[dict] = []
+    lines = text.split("\n")
+    position = 0
+    while position + 1 < len(lines):
+        if not _is_markdown_table_row(lines[position]):
+            position += 1
+            continue
+        separator = _markdown_separator_cells(lines[position + 1])
+        if separator is None:
+            position += 1
+            continue
+        header = markdown_table_cells(lines[position])
+        if len(header) > len(separator):
+            header = header[: len(separator)]
+        header += [""] * (len(separator) - len(header))
+        rows: list[list[str]] = []
+        end = position + 2
+        while end < len(lines):
+            stripped = lines[end].strip()
+            if not stripped or not _is_markdown_table_row(lines[end]) or _markdown_separator_cells(lines[end]) is not None:
+                break
+            cells = markdown_table_cells(lines[end])
+            if len(cells) > len(header):
+                cells = cells[: len(header)]
+            cells += [""] * (len(header) - len(cells))
+            rows.append(cells)
+            end += 1
+        if not rows:
+            position += 1
+            continue
+        if any(cell for row in rows for cell in row) or any(header):
+            tables.append({"start": position, "end": end, "header": header, "rows": rows})
+        position = end
+    return tables
+
+
+def copy_image_to_clipboard(image) -> bool:
+    """Put an image on the Windows clipboard as CF_DIB so any target can paste it."""
+    from PIL import ImageGrab
+
+    try:
+        return bool(ImageGrab.copyclipboard(image))
+    except Exception:
+        return False
+
+
+def copy_image_file_to_clipboard(path: Path) -> bool:
+    from PIL import Image
+
+    try:
+        with Image.open(path) as original:
+            return copy_image_to_clipboard(original.convert("RGB"))
+    except (OSError, ValueError, Exception):
+        return False
+
+
+def reveal_in_file_manager(path: Path) -> None:
+    if sys.platform == "win32":
+        if path.is_dir():
+            os.startfile(path)
+        else:
+            subprocess.Popen(["explorer.exe", "/select,", str(path)])
+    else:
+        subprocess.Popen(["xdg-open", str(path if path.is_dir() else path.parent)])
+
+
 DEFAULT_MODEL = "glm-5.3-flash"
-APP_VERSION = "0.8.0"
-APP_BUILD = 78
+APP_VERSION = "0.8.3"
+APP_BUILD = 81
 DEFAULT_MODEL_CONTEXT_WINDOW = 128_000
 DEFAULT_MODEL_AUTO_COMPACT_TOKEN_LIMIT = 112_000
 MAX_MODEL_CONTEXT_WINDOW = 2_000_000
@@ -451,6 +561,47 @@ def theme_background(host, *surfaces):
               if event.widget == host and pending is not None else None, add="+")
 
 
+class MarkdownTableFrame(tk.Frame):
+    """A pipe-style Markdown table rendered as a bordered grid of labels."""
+
+    BORDER = "#3d4a63"
+    HEADER_BG = "#1d2a44"
+    HEADER_FG = "#cfe0f7"
+    BODY_FG = "#e4e4e4"
+
+    def __init__(self, master, table: dict, max_width: int = 640) -> None:
+        super().__init__(master, bg=DETAIL_BG, bd=0, highlightthickness=1,
+                         highlightbackground=self.BORDER, highlightcolor=self.BORDER)
+        self.table = table
+        self.max_width = max_width
+        body_font = (UI_FONT, 11)
+        header_font = (UI_FONT, 11, "bold")
+        columns = len(table.get("header") or [])
+        for row in table.get("rows", []):
+            columns = max(columns, len(row))
+        columns = max(columns, 1)
+        cell_width = max(60, (max_width - 24) // columns)
+        self.grid_columnconfigure(tuple(range(columns)), weight=1, uniform="mdtable")
+        row_index = 0
+        if table.get("header"):
+            for column, cell in enumerate(table["header"]):
+                tk.Label(self, text=cell, bg=self.HEADER_BG, fg=self.HEADER_FG, font=header_font,
+                         anchor="w", justify="left", padx=10, pady=6,
+                         wraplength=cell_width).grid(row=row_index, column=column, sticky="nsew",
+                                                     padx=(0 if column == 0 else 1, 0),
+                                                     pady=(0 if row_index == 0 else 1, 0))
+            row_index += 1
+        for index, cells in enumerate(table.get("rows", [])):
+            background = DETAIL_BG if index % 2 == 0 else "#182338"
+            for column, cell in enumerate(cells):
+                tk.Label(self, text=cell, bg=background, fg=self.BODY_FG, font=body_font,
+                         anchor="w", justify="left", padx=10, pady=5,
+                         wraplength=cell_width).grid(row=row_index, column=column, sticky="nsew",
+                                                     padx=(0 if column == 0 else 1, 0),
+                                                     pady=(0 if row_index == 0 else 1, 0))
+            row_index += 1
+
+
 class ImagePreview:
     """One local image, fitted inside a full-screen window without API calls."""
     def __init__(self, parent: tk.Tk, path: Path) -> None:
@@ -465,6 +616,7 @@ class ImagePreview:
         toolbar = tk.Frame(self.window, bg=CHAT_BG, padx=20, pady=15)
         toolbar.pack(fill="x")
         ttk.Button(toolbar, text="关闭（Esc）", command=self.close).pack(side="right")
+        ttk.Button(toolbar, text="复制图片", command=self.copy_image).pack(side="right", padx=(0, 8))
         tk.Label(toolbar, text=path.name, bg=CHAT_BG, fg="#eeeeee", anchor="w").pack(side="left", fill="x", expand=True)
         self.label = tk.Label(self.window, bg=CHAT_BG, fg="#bbbbbb", text="正在读取图片…")
         self.label.pack(fill="both", expand=True, padx=20, pady=(0, 20))
@@ -503,6 +655,11 @@ class ImagePreview:
             fitted = background
         self.photo = ImageTk.PhotoImage(fitted, master=self.window)
         self.label.configure(image=self.photo, text="")
+
+    def copy_image(self) -> None:
+        if self.image is None:
+            return
+        copy_image_to_clipboard(self.image.convert("RGB"))
 
     def close(self) -> None:
         if self.resize_timer:
@@ -928,6 +1085,10 @@ IMAGE_TOOL = {"type": "function", "name": "generate_image", "description": IMAGE
     }, "required": ["prompt"], "additionalProperties": False}}
 
 
+def image_generation_tool_content(paths):
+    return [{"type": "inputText", "text": f"图片已成功生成并保存到：{path}"} for path in paths]
+
+
 def closest_image_ratio(width, height):
     return min(IMAGE_RATIOS, key=lambda value: abs(math.log((width / height) / (int(value.split(":")[0]) / int(value.split(":")[1])))))
 
@@ -1117,8 +1278,10 @@ def latest_update(current_build):
     with urllib.request.urlopen(request, timeout=20) as response:
         files = json.load(response)
     best = None
-    for entry in files if isinstance(files, list) else []:
-        if not isinstance(entry, dict):
+    if not isinstance(files, list):
+        raise ValueError("服务器返回的文件列表格式有误")
+    for entry in files:
+        if not isinstance(entry, dict) or not entry.get("id"):
             continue
         parsed = parse_update_name(entry.get("name"))
         if parsed and parsed["build"] > current_build and (best is None or parsed["build"] > best["build"]):
@@ -1150,13 +1313,14 @@ def draw_identicon(canvas, size=30):
     canvas.delete("all")
     seed = avatar_seed()
     color = AVATAR_COLORS[int(seed[:2], 16) % len(AVATAR_COLORS)]
-    cell = size / 5
+    canvas.create_oval(0, 0, size - 1, size - 1, fill="#30384b", outline="")
+    cell = (size - 12) / 5
     for row in range(5):
         for column in range(3):
             if int(seed[(row * 3 + column) * 2:(row * 3 + column) * 2 + 2], 16) % 2:
                 for mirrored in (column, 4 - column):
-                    canvas.create_rectangle(mirrored * cell, row * cell, (mirrored + 1) * cell,
-                                            (row + 1) * cell, fill=color, outline=color)
+                    canvas.create_rectangle(6 + mirrored * cell, 6 + row * cell, 6 + (mirrored + 1) * cell,
+                                            6 + (row + 1) * cell, fill=color, outline=color)
 
 
 def install_root():
@@ -1182,7 +1346,7 @@ def apply_update(zip_path):
         script.write_text(
             "#!/bin/sh\n"
             f"while kill -0 {os.getpid()} 2>/dev/null; do sleep 0.5; done\n"
-            f"cd {shlex.quote(str(stage))} && python3 install.py && exec \"$HOME/.local/bin/zhushou\"\n",
+            f"cd {shlex.quote(str(installers[0].parent))} && python3 install.py && exec \"$HOME/.local/bin/zhushou\"\n",
             encoding="utf-8")
         script.chmod(0o755)
         subprocess.Popen(["/bin/sh", str(script)], start_new_session=True,
@@ -1197,7 +1361,8 @@ def apply_update(zip_path):
         "param([int]$ProcessId, [string]$Source, [string]$Target, [string]$Exe, [string]$Stage)\n"
         "$ErrorActionPreference = 'Stop'\n"
         "while (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 500 }\n"
-        "robocopy $Source $Target /MIR /NFL /NDL /NJH /NJS /NP | Out-Null\n"
+        "robocopy $Source $Target /E /NFL /NDL /NJH /NJS /NP | Out-Null\n"
+        "if ($LASTEXITCODE -ge 8) { throw 'Update copy failed' }\n"
         "Remove-Item -LiteralPath $Stage -Recurse -Force -ErrorAction SilentlyContinue\n"
         "Start-Process -FilePath $Exe\n",
         encoding="utf-8")
@@ -1879,7 +2044,7 @@ class AppServerClient:
                 paths = ImageGenerator(self.token, self.ui.api_origin, Path(self.workspace), self.ui.inline_event_threadsafe).generate(args)
                 for path in paths:
                     self.ui.root.after(0, lambda value=path: self.ui.image_ready(value))
-                self.response(request_id, {"success": True, "contentItems": [{"type": "inputText", "text": f"图片已成功生成并保存到：{path}"} for path in paths]})
+                self.response(request_id, {"success": True, "contentItems": image_generation_tool_content(paths)})
             except Exception as exc:
                 self.ui.root.after(0, lambda message=str(exc): self.ui.inline_event("图片生成失败", message, True))
                 self.response(request_id, {"success": False, "contentItems": [{"type": "inputText", "text": f"图片生成失败：{exc}"}]})
@@ -2252,15 +2417,23 @@ class CodexGLMWindow:
         self.history_list.configure(yscrollcommand=scroll_history)
         self.history_list.bind("<MouseWheel>", self._scroll_history)
         self.history_list.bind("<Configure>", self.fit_history_titles)
-        footer = ttk.Frame(sidebar, style="Panel.TFrame")
+        footer = ttk.Frame(sidebar, style="Panel.TFrame", padding=(4, 10, 4, 4))
         footer.grid(row=4, column=0, sticky="ew", pady=(10, 0))
         footer.grid_columnconfigure(1, weight=1)
         self.avatar_canvas = tk.Canvas(footer, bg=PANEL_BG, bd=0, highlightthickness=0)
         self.avatar_canvas.grid(row=0, column=0, sticky="w")
         draw_identicon(self.avatar_canvas)
-        self.update_button = ttk.Button(footer, text="检查更新", command=self.on_update_button)
+        self.update_button = ttk.Button(footer, text="↻", width=3, command=self.on_update_button)
         self.update_button.grid(row=0, column=2, sticky="e")
+        self.update_hint = ttk.Label(footer, text="检查更新", background=PANEL_BG, foreground="#b7c1cf")
+        self.update_hint.grid(row=0, column=1, sticky="e", padx=5)
+        self.update_hint.grid_remove()
+        for event in ("<Enter>", "<FocusIn>"):
+            self.update_button.bind(event, lambda _event: self.update_hint.grid())
+        for event in ("<Leave>", "<FocusOut>"):
+            self.update_button.bind(event, lambda _event: self.update_hint.grid_remove())
         self.update_info = None
+        self.manual_check_pending = False
         self.update_state = "idle"
 
         center = ttk.Frame(self.root, style="Main.TFrame")
@@ -2491,10 +2664,33 @@ class CodexGLMWindow:
         ranges = self.chat.tag_ranges("pending_reply")
         for start, end in reversed(list(zip(ranges[::2], ranges[1::2]))):
             content = self.chat.get(start, end)
+            if parse_markdown_tables(content):
+                self.chat.delete(start, end)
+                self._insert_reply_tables(start, content)
+                continue
             if MESSAGE_LINK.search(content):
                 self.chat.delete(start, end)
                 self._insert_reply(start, content)
         self.chat.tag_remove("pending_reply", "1.0", "end")
+
+    def _insert_reply_tables(self, index, text):
+        tables = parse_markdown_tables(text)
+        lines = text.split("\n")
+        self.chat.mark_set("reply_table", index)
+        self.chat.mark_gravity("reply_table", "right")
+        offset = 0
+        for table in tables:
+            before = "\n".join(lines[offset: table["start"]]).strip("\n")
+            if before:
+                self.chat.insert("reply_table", before + "\n")
+            frame = MarkdownTableFrame(self.chat, table)
+            self.chat.window_create("reply_table", window=frame, padx=2, pady=4)
+            self.chat.insert("reply_table", "\n")
+            offset = table["end"]
+        tail = "\n".join(lines[offset:]).strip("\n")
+        if tail:
+            self.chat.insert("reply_table", tail + "\n")
+        self.chat.mark_unset("reply_table")
 
     def _link_at(self, event):
         index = self.chat.index(f"@{event.x},{event.y}")
@@ -2596,9 +2792,11 @@ class CodexGLMWindow:
         self.root.after(2000, self.refresh_update_info)
 
     def set_update_button(self, text):
-        self.update_button.configure(text=text)
+        icon = "↻" if text == "检查更新" else "↓" if text.startswith("更新 v") else "⋯"
+        self.update_hint.configure(text=text)
+        self.update_button.configure(text=icon)
 
-    def refresh_update_info(self):
+    def refresh_update_info(self, manual=False):
         if self.update_state in {"checking", "downloading"}:
             return
         try:
@@ -2610,28 +2808,39 @@ class CodexGLMWindow:
         self.set_update_button("检查更新…")
 
         def worker():
+            error = None
             try:
                 info = latest_update(APP_BUILD)
-            except (OSError, ValueError, urllib.error.URLError):
-                info = None
-            self.update_info = info
+            except (OSError, ValueError, urllib.error.URLError) as exc:
+                info, error = None, str(exc)
 
             def apply_state():
                 if self.update_state == "downloading" or not self.update_button.winfo_exists():
                     return
                 self.update_state = "idle"
+                self.update_info = info
                 self.set_update_button(f"更新 v{info['version']}" if info else "检查更新")
+                if manual or self.manual_check_pending:
+                    if error:
+                        messagebox.showerror("检查更新失败", error, parent=self.root)
+                    elif info:
+                        self.on_update_button()
+                    else:
+                        messagebox.showinfo("检查更新", f"已经是最新版本 · build{APP_BUILD}", parent=self.root)
+                self.manual_check_pending = False
 
             self.root.after(0, apply_state)
 
         threading.Thread(target=worker, daemon=True).start()
 
     def on_update_button(self):
+        if self.update_state == "checking":
+            self.manual_check_pending = True
         if self.update_state != "idle":
             return
         info = self.update_info
         if not info:
-            self.refresh_update_info()
+            self.refresh_update_info(manual=True)
             return
         if not messagebox.askokcancel("发现新版本",
                                       f"检测到新版本 v{info['version']} · build{info['build']}（当前 build{APP_BUILD}）。\n"
@@ -3175,6 +3384,9 @@ class CodexGLMWindow:
         self.chat_image_photos.clear()
         self.chat.configure(state="normal")
         self.chat.delete("1.0", "end")
+        for child in list(self.chat.winfo_children()):
+            if isinstance(child, MarkdownTableFrame):
+                child.destroy()
         for tag in self.chat.tag_names():
             if tag.startswith("target:"):
                 self.chat.tag_delete(tag)
@@ -3435,7 +3647,10 @@ class CodexGLMWindow:
         display_role = "AI筑手" if tag == "agent" and role == "Agent" else role
         self.chat.insert("end", f"{display_role}\n", tag)
         if tag == "agent":
-            self._insert_reply("end-1c", content + "\n")
+            if parse_markdown_tables(content):
+                self._insert_reply_tables("end-1c", content + "\n")
+            else:
+                self._insert_reply("end-1c", content + "\n")
         else:
             self.chat.insert("end", content + "\n")
         if tag == "user":
@@ -4244,14 +4459,50 @@ class CodexGLMWindow:
         self.chat_image_photos.append(photo)
         image = tk.Label(self.chat, image=photo, cursor="hand2", bg=COMPOSER_BG, bd=0)
         image.bind("<Button-1>", lambda _event, value=path: self.show_image(value))
+        image.bind("<Button-3>", lambda _event, value=path: self.image_context_menu(_event, value))
         button = tk.Button(self.chat, text="查看图片", command=lambda: self.show_image(path),
                            bg="#333333", fg="#dddddd", relief="flat", padx=10, pady=2)
+        button.bind("<Button-3>", lambda _event, value=path: self.image_context_menu(_event, value))
         self.image_buttons.append(button)
         self.chat.configure(state="normal")
         self.chat.window_create("end", window=image, padx=8, pady=4)
         self.chat.insert("end", "\n")
         self.chat.window_create("end", window=button, padx=8, pady=2)
         self.chat.configure(state="disabled")
+
+    def image_context_menu(self, event, path: Path) -> None:
+        menu = tk.Menu(self.chat, tearoff=False, bg=MENU_BG, fg="#eeeeee",
+                       activebackground="#3b3b3b", activeforeground="#ffffff")
+        menu.add_command(label="复制图片", command=lambda: self.copy_image_file(path))
+        menu.add_command(label="查看图片", command=lambda: self.show_image(path))
+        menu.add_command(label="在文件管理器中显示", command=lambda: reveal_in_file_manager(path))
+        menu.add_command(label="另存为…", command=lambda: self.save_image_file_as(path))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def copy_image_file(self, path: Path) -> None:
+        if copy_image_file_to_clipboard(path):
+            self.inline_event("图片已复制", path.name)
+        else:
+            self.inline_event("复制图片失败", path.name, True)
+
+    def save_image_file_as(self, path: Path) -> None:
+        target = filedialog.asksaveasfilename(
+            title="另存为图片", parent=self.root,
+            initialfile=path.name, defaultextension=path.suffix or ".png",
+            filetypes=[("图片", "*" + (path.suffix or ".png")), ("所有文件", "*.*")])
+        if not target:
+            return
+        target_path = Path(target)
+        try:
+            if target_path != path:
+                shutil.copyfile(path, target_path)
+        except OSError as error:
+            self.inline_event("保存图片失败", str(error), True)
+            return
+        self.inline_event("图片已另存", target_path.name)
 
     def show_image(self, path: Path) -> None:
         if self.image_editor is not None:

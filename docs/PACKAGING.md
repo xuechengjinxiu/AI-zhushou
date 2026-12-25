@@ -108,3 +108,16 @@ xvfb-run -a "$APP_DIR/.venv/bin/python" "$APP_DIR/self_test.py"
 ```
 
 最终还应在实际桌面试一次文本/图片粘贴。在远程桌面环境中，剪贴板表现也取决于桥接程序。安装失败时先确认运行的是 x64 Ubuntu；缺 `tkinter`、`venv` 或 `xdg-user-dir` 时装齐前述依赖。固定运行时损坏时替换该归档；若为默认缓存，移走错误缓存后重装即可重新下载。
+
+
+## 上传安装包供客户端更新
+
+在团队文件共享页面上传构建后的原始安装包，点击「开始上传」并等待文件出现在列表。客户端读取同站点的 `/api/files`，按平台、架构和文件名挑选高于本机 build 的最大值。版本号和 build 必须与包内源码一致，同批次各平台共用版本与 build。
+
+- macOS Apple Silicon 使用 `筑手-macOS-arm64-v0.8.3-build81.dmg`。
+- Windows x64 使用 `Zhushou-Windows-x64-v0.8.3-build81.zip`。ZIP 包含 EXE 与运行时，由 Windows 打包步骤生成。
+- 如需发布 Ubuntu，使用手册对应入口生成的 `Zhushou-Ubuntu-x64-v<VERSION>-build<BUILD>.zip`。
+
+保留上述命名规则，下一次发布递增 build。共享页上的「一键构建包」供源码构建使用，客户端识别的是上述运行安装包。校验文件可一并上传留存。
+
+客户端启动后后台检查一次，点击侧栏底部刷新图标可随时重查。检查成功且发现新版时显示下载图标，点击并确认后下载、替换与重启。macOS 先将应用放进可写的应用程序目录，并退出进行中的工作后更新。Windows 解压至可写目录使用。

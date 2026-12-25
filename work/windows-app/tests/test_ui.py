@@ -289,6 +289,96 @@ class DesktopLayoutTests(unittest.TestCase):
             self.assertIn("target:" + str(Path(folder) / "文件 目录" / "模型.zip"), window.chat.tag_names(ranges[0]))
             self.assertIn("target:https://example.org", window.chat.tag_names(ranges[2]))
 
+    def test_markdown_table_parsing_and_inline_rendering(self):
+        text = ("| 排名 | 报价 |\n"
+                "| --- | ---: |\n"
+                "| 1 | 100 |\n"
+                "| 2 | 200 |\n"
+                "完成。")
+        tables = app.parse_markdown_tables(text)
+        self.assertEqual(len(tables), 1)
+        table = tables[0]
+        self.assertEqual(table["header"], ["排名", "报价"])
+        self.assertEqual(table["rows"], [["1", "100"], ["2", "200"]])
+        self.assertEqual(app.parse_markdown_tables("| 只有表头 |\n| --- |\n"), [])
+        self.assertEqual(app.parse_markdown_tables("普通文本\n|a|b|\n|---|---|"), [])
+        self.assertEqual(app.markdown_table_cells(r"| a \| b | c |"), [r"a | b", "c"])
+
+        root = app.tk.Tk()
+        self.addCleanup(root.destroy)
+        window = object.__new__(app.CodexGLMWindow)
+        window.chat = app.tk.Text(root)
+        window.chat.pack()
+        window.workspace = Path(".")
+        window._follow_output = Mock()
+        window.busy = False
+        window.current_assistant = False
+        window.reasoning_current_block = None
+        window.reasoning_blocks = []
+        window.agent_delta("| 排名 | 报价 |\n| --- | ---: |\n| 1 | 100 |\n| 2 | 200 |\n完成。")
+        self.assertTrue(window.chat.tag_ranges("pending_reply"))
+        window.agent_message_done()
+        self.assertEqual(window.chat.tag_ranges("pending_reply"), ())
+        text_value = window.chat.get("1.0", "end-1c")
+        self.assertNotIn("| --- |", text_value)
+        self.assertNotIn("| 排名 |", text_value)
+        self.assertIn("完成。", text_value)
+        frames = [widget for widget in window.chat.winfo_children() if isinstance(widget, app.MarkdownTableFrame)]
+        self.assertEqual(len(frames), 1)
+        labels = [child.cget("text") for child in frames[0].winfo_children()]
+        self.assertIn("排名", labels)
+        self.assertIn("200", labels)
+
+        window.chat.delete("1.0", "end")
+        for stale in [widget for widget in window.chat.winfo_children()
+                      if isinstance(widget, app.MarkdownTableFrame)]:
+            stale.destroy()
+        window.append_chat("Agent", text, "agent")
+        frames = [widget for widget in window.chat.winfo_children() if isinstance(widget, app.MarkdownTableFrame)]
+        self.assertEqual(len(frames), 1)
+        text_value = window.chat.get("1.0", "end-1c")
+        self.assertIn("完成。", text_value)
+        self.assertNotIn("| --- |", text_value)
+
+    def test_image_context_menu_copies_and_reveals(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"APPDATA": folder}):
+            root = app.tk.Tk()
+            self.addCleanup(root.destroy)
+            window = object.__new__(app.CodexGLMWindow)
+            window.inline_event = Mock()
+            source = Path(folder) / "copy.png"
+            Image.new("RGB", (32, 24), "#123456").save(source)
+            copied, revealed = [], []
+            with patch.object(app, "copy_image_file_to_clipboard", lambda path: copied.append(path) or True), \
+                 patch.object(app, "reveal_in_file_manager", lambda path: revealed.append(path)):
+                window.copy_image_file(source)
+                app.reveal_in_file_manager(source)
+            self.assertEqual(copied, [source])
+            self.assertEqual(revealed, [source])
+            window.inline_event.assert_called_once_with("图片已复制", "copy.png")
+
+    def test_image_context_menu_saves_copy(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as folder:
+            root = app.tk.Tk()
+            self.addCleanup(root.destroy)
+            window = object.__new__(app.CodexGLMWindow)
+            window.inline_event = Mock()
+            window.root = root
+            source = Path(folder) / "shot.png"
+            Image.new("RGB", (32, 24), "#123456").save(source)
+            target = Path(folder) / "shot copy.png"
+            with patch.object(app.filedialog, "asksaveasfilename", return_value=str(target)):
+                window.save_image_file_as(source)
+            self.assertTrue(target.is_file())
+            self.assertEqual(target.read_bytes(), source.read_bytes())
+            window.inline_event.assert_called_once_with("图片已另存", target.name)
+
+            with patch.object(app.filedialog, "asksaveasfilename", return_value=""):
+                window.save_image_file_as(source)
+            self.assertEqual(window.inline_event.call_count, 1)
+
 
     def test_parallel_tasks_switch_views_inside_one_system_window(self):
         with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {"APPDATA": temporary}):

@@ -29,6 +29,12 @@ func processingDuration(from turn: JSON) -> TimeInterval? {
     return nil
 }
 
+func imageGenerationToolContent(_ urls: [URL]) -> [JSON] {
+    urls.map { url in
+        ["type": "inputText", "text": "图片已成功生成并保存到：\(url.path)"]
+    }
+}
+
 private func canonicalHistoryWorkspace(_ path: String?) -> String {
     let general = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("CodexGLM/GeneralWorkspace").standardizedFileURL.path
@@ -1713,11 +1719,10 @@ final class AppServerClient {
                                     case .success(let urls):
                                         for url in urls { self.emitGeneratedImage(url) }
                                         self.emitActivity("图片已保存", detail: urls.map(\.path).joined(separator: "\n"), error: false)
-                                        let content: [JSON] = urls.flatMap { url in
-                                            [["type": "inputText", "text": "图片已成功生成并保存到：\(url.path)"],
-                                             ["type": "inputImage", "imageUrl": url.absoluteString]]
-                                        }
-                                        self.sendResponse(id: id, result: ["success": true, "contentItems": content])
+                                        self.sendResponse(id: id, result: [
+                                            "success": true,
+                                            "contentItems": imageGenerationToolContent(urls)
+                                        ])
                                     case .failure(let error):
                                         let message = error.localizedDescription
                                         self.emitActivity("图片生成失败", detail: message, error: true)
@@ -2036,6 +2041,215 @@ final class RoundedLabel: NSTextField {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
+// MARK: - Markdown tables
+
+/// A pipe-style Markdown table extracted from assistant text.
+struct MarkdownTable {
+    let range: Range<String.Index>
+    let header: [String]
+    let rows: [[String]]
+    var hasHeader: Bool { !header.isEmpty }
+
+    var columnCount: Int { max(header.count, rows.map(\.count).max() ?? 0) }
+
+    var isBlank: Bool { header.isEmpty && rows.allSatisfy { $0.allSatisfy(\.isEmpty) } }
+}
+
+/// Split one Markdown table row into cells, honouring backslash-escaped pipes.
+func markdownTableCells(_ line: String) -> [String] {
+    var cells: [String] = []
+    var current = ""
+    var escaped = false
+    var iterator = line.makeIterator()
+    while let character = iterator.next() {
+        if escaped {
+            current.append(character)
+            escaped = false
+            continue
+        }
+        if character == "\\" {
+            escaped = true
+            continue
+        }
+        if character == "|" {
+            cells.append(current.trimmingCharacters(in: .whitespaces))
+            current = ""
+            continue
+        }
+        current.append(character)
+    }
+    if escaped { current.append("\\") }
+    cells.append(current.trimmingCharacters(in: .whitespaces))
+    if cells.count > 1 { cells.removeFirst() }
+    if cells.count > 1, cells.last?.isEmpty == true { cells.removeLast() }
+    return cells
+}
+
+private func markdownSeparatorCells(_ line: String) -> [String]? {
+    let cells = markdownTableCells(line)
+    guard !cells.isEmpty else { return nil }
+    for cell in cells where !cell.allSatisfy({ $0 == "-" || $0 == ":" }) || cell.isEmpty {
+        return nil
+    }
+    return cells
+}
+
+/// Parse every pipe table in `text`. Tables need at least one body row so a
+/// lone header or stray pipe line is never mistaken for a table.
+func markdownTables(in text: String) -> [MarkdownTable] {
+    var tables: [MarkdownTable] = []
+    let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+    var starts: [String.Index] = []
+    var index = text.startIndex
+    for line in lines {
+        starts.append(index)
+        let next = text.index(index, offsetBy: line.count)
+        index = next == text.endIndex ? next : text.index(after: next)
+    }
+    var position = 0
+    while position + 1 < lines.count {
+        guard lines[position].contains("|"),
+              !markdownTableCells(lines[position]).isEmpty,
+              let separator = markdownSeparatorCells(lines[position + 1]) else {
+            position += 1
+            continue
+        }
+        var header = markdownTableCells(lines[position])
+        if header.count > separator.count { header.removeLast(header.count - separator.count) }
+        header.append(contentsOf: repeatElement("", count: max(0, separator.count - header.count)))
+        var rows: [[String]] = []
+        var end = position + 2
+        while end < lines.count {
+            let trimmed = lines[end].trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || !lines[end].contains("|") || markdownSeparatorCells(lines[end]) != nil { break }
+            var cells = markdownTableCells(lines[end])
+            if cells.count > header.count { cells.removeLast(cells.count - header.count) }
+            cells.append(contentsOf: repeatElement("", count: max(0, header.count - cells.count)))
+            rows.append(cells)
+            end += 1
+        }
+        guard !rows.isEmpty else { position += 1; continue }
+        let rangeEnd = end < starts.count ? starts[end] : text.endIndex
+        let table = MarkdownTable(range: starts[position]..<rangeEnd, header: header, rows: rows)
+        if !table.isBlank { tables.append(table) }
+        position = end
+    }
+    return tables
+}
+
+/// Rendered Markdown table: header, separator-free body, thin grid lines.
+final class MarkdownTableView: NSView {
+    static let fontSize: CGFloat = 12.5
+
+    let table: MarkdownTable
+    private var widths: [CGFloat] = []
+
+    private static let headerColor = NSColor(calibratedRed: 0.80, green: 0.86, blue: 0.96, alpha: 1)
+    private static let bodyColor = NSColor.labelColor
+    private static let gridColor = NSColor(calibratedWhite: 0.32, alpha: 1)
+    private static let bandColor = NSColor(calibratedWhite: 1, alpha: 0.04)
+    private static let padding: CGFloat = 9
+    private static let rowHeight: CGFloat = 26
+
+    init(table: MarkdownTable) {
+        self.table = table
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private func measure() {
+        let font = NSFont.systemFont(ofSize: MarkdownTableView.fontSize)
+        var widths = Array(repeating: CGFloat(0), count: table.columnCount)
+        func textWidth(_ value: String) -> CGFloat {
+            (value as NSString).size(withAttributes: [.font: font]).width
+        }
+        if table.hasHeader {
+            for (index, cell) in table.header.enumerated() where index < widths.count {
+                widths[index] = textWidth(cell)
+            }
+        }
+        for row in table.rows {
+            for (index, cell) in row.enumerated() where index < widths.count {
+                widths[index] = max(widths[index], textWidth(cell))
+            }
+        }
+        let total = widths.reduce(0, +) + MarkdownTableView.padding * 2 * CGFloat(widths.count)
+        let limit = max(240, min(690, window?.contentView?.bounds.width ?? 690))
+        if total > limit {
+            let scale = (limit - MarkdownTableView.padding * 2 * CGFloat(widths.count)) / total
+            widths = widths.map { max(46, $0 * scale) }
+        }
+        self.widths = widths
+    }
+
+    private func cellString(_ row: [String], _ column: Int) -> String {
+        guard column < row.count else { return "" }
+        return row[column]
+    }
+
+    override var intrinsicContentSize: NSSize {
+        measure()
+        let rows = (table.hasHeader ? 1 : 0) + table.rows.count
+        return NSSize(width: NSView.noIntrinsicMetric, height: CGFloat(rows) * MarkdownTableView.rowHeight + 2)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        measure()
+        guard !widths.isEmpty else { return }
+        let font = NSFont.systemFont(ofSize: MarkdownTableView.fontSize)
+        let boldFont = NSFont.boldSystemFont(ofSize: MarkdownTableView.fontSize)
+        let grid = MarkdownTableView.gridColor
+        let rowHeight = MarkdownTableView.rowHeight
+        var y = bounds.maxY
+
+        func drawRow(_ cells: [String], header: Bool) {
+            let height = rowHeight
+            if header {
+                NSColor(calibratedWhite: 1, alpha: 0.06).setFill()
+                NSBezierPath(rect: NSRect(x: 0, y: y - height, width: bounds.width, height: height)).fill()
+            }
+            var x: CGFloat = 0
+            for (column, width) in widths.enumerated() {
+                let value = cellString(cells, column)
+                let attributes: [NSAttributedString.Key: Any] = [
+                    .font: header ? boldFont : font,
+                    .foregroundColor: header ? MarkdownTableView.headerColor : MarkdownTableView.bodyColor
+                ]
+                let attributed = NSAttributedString(string: value, attributes: attributes)
+                let size = attributed.size()
+                let drawPoint = NSPoint(x: x + MarkdownTableView.padding,
+                                        y: y - (height + size.height) / 2)
+                attributed.draw(at: drawPoint)
+                grid.setStroke()
+                let line = NSBezierPath()
+                line.move(to: NSPoint(x: x + width, y: y))
+                line.line(to: NSPoint(x: x + width, y: y - height))
+                line.lineWidth = 1
+                line.stroke()
+                x += width
+            }
+            grid.setStroke()
+            let baseline = NSBezierPath()
+            baseline.move(to: NSPoint(x: 0, y: y - height))
+            baseline.line(to: NSPoint(x: x, y: y - height))
+            baseline.lineWidth = 1
+            baseline.stroke()
+            y -= height
+        }
+
+        if table.hasHeader { drawRow(table.header, header: true) }
+        for (index, row) in table.rows.enumerated() {
+            if index % 2 == 1 {
+                NSColor(calibratedWhite: 1, alpha: 0.03).setFill()
+                NSBezierPath(rect: NSRect(x: 0, y: y - rowHeight, width: bounds.width, height: rowHeight)).fill()
+            }
+            drawRow(row, header: false)
+        }
+    }
+}
+
 private final class MessageLinkView: NSTextView {
     static let pattern = try! NSRegularExpression(pattern: #"\[([^\]\n]+)\]\((?:<([^>\n]+)>|((?:[^()\n]|\([^()\n]*\))+))\)|`((?:/|~/)[^`\n]+)`|(?:https?://|file:///)[^\s<>`\[\]，。]+|(?<![\w:/])(?:/|~/)[^\s<>()`\[\]，。]+"#, options: .caseInsensitive)
 
@@ -2130,6 +2344,7 @@ final class MessageBubble: NSBox {
 
     private let linkWorkspace: URL?
     private var linkedView: MessageLinkView?
+    private var tableViews: [NSView] = []
     private(set) var sourceText: String
 
     init(role: String, text: String, workspace: URL? = nil) {
@@ -2173,7 +2388,13 @@ final class MessageBubble: NSBox {
     }
 
     private func renderLinks() {
-        guard let body = MessageLinkView.render(sourceText, workspace: linkWorkspace, font: label.font!) else { return }
+        guard let font = label.font else { return }
+        let tables = markdownTables(in: sourceText)
+        if !tables.isEmpty {
+            renderTableBlocks(tables)
+            return
+        }
+        guard let body = MessageLinkView.render(sourceText, workspace: linkWorkspace, font: font) else { return }
         let view = linkedView ?? MessageLinkView()
         if linkedView == nil {
             view.isEditable = false
@@ -2194,6 +2415,43 @@ final class MessageBubble: NSBox {
         label.stringValue = body.string
         label.alphaValue = 0
         view.textStorage?.setAttributedString(body)
+    }
+
+    private func renderTableBlocks(_ tables: [MarkdownTable]) {
+        linkedView?.removeFromSuperview()
+        linkedView = nil
+        removeTableViews()
+        var last = sourceText.startIndex
+        for table in tables {
+            let segment = String(sourceText[last..<table.range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !segment.isEmpty {
+                let view = RoundedLabel(segment, color: .labelColor, size: 14)
+                view.alignment = .left
+                view.lineBreakMode = .byWordWrapping
+                root.addArrangedSubview(view)
+            }
+            let tableView = MarkdownTableView(table: table)
+            root.addArrangedSubview(tableView)
+            tableView.widthAnchor.constraint(lessThanOrEqualTo: root.widthAnchor).isActive = true
+            tableViews.append(tableView)
+            last = table.range.upperBound
+        }
+        let tail = String(sourceText[last...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tail.isEmpty {
+            let view = RoundedLabel(tail, color: .labelColor, size: 14)
+            view.alignment = .left
+            view.lineBreakMode = .byWordWrapping
+            root.addArrangedSubview(view)
+        }
+        label.isHidden = true
+    }
+
+    private func removeTableViews() {
+        for view in tableViews {
+            root.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        tableViews.removeAll()
     }
 
     private func installEditButton() {
@@ -2282,6 +2540,10 @@ final class MessageBubble: NSBox {
             linkedView.removeFromSuperview()
             self.linkedView = nil
             label.alphaValue = 1
+        }
+        if !tableViews.isEmpty {
+            removeTableViews()
+            label.isHidden = false
         }
         label.stringValue = sourceText
     }
@@ -2920,6 +3182,7 @@ final class ProjectHistoryHeader: NSBox {
 
 final class GeneratedImageView: NSBox {
     var onViewImage: ((URL) -> Void)?
+    var onCopyImage: ((URL) -> Bool)?
     fileprivate let fileURL: URL
     let isUserImage: Bool
 
@@ -2959,8 +3222,59 @@ final class GeneratedImageView: NSBox {
         onViewImage?(fileURL)
     }
 
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = NSMenu()
+        let copy = NSMenuItem(title: "复制图片", action: #selector(copyImage), keyEquivalent: "")
+        copy.target = self
+        menu.addItem(copy)
+        let view = NSMenuItem(title: "查看图片", action: #selector(viewImage), keyEquivalent: "")
+        view.target = self
+        menu.addItem(view)
+        let reveal = NSMenuItem(title: "在访达中显示", action: #selector(revealImage), keyEquivalent: "")
+        reveal.target = self
+        menu.addItem(reveal)
+        let save = NSMenuItem(title: "另存为…", action: #selector(saveImageAs), keyEquivalent: "")
+        save.target = self
+        menu.addItem(save)
+        return menu
+    }
+
+    @objc private func copyImage() {
+        if onCopyImage?(fileURL) == true { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        if let image = NSImage(contentsOf: fileURL), pasteboard.writeObjects([image]) { return }
+        if let data = try? Data(contentsOf: fileURL) {
+            pasteboard.setData(data, forType: .png)
+        }
+    }
+
+    @objc private func revealImage() {
+        NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+    }
+
+    @objc private func saveImageAs() {
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = fileURL.lastPathComponent
+        panel.begin { response in
+            guard response == .OK, let target = panel.url, target != self.fileURL else { return }
+            do {
+                if FileManager.default.fileExists(atPath: target.path) {
+                    try FileManager.default.removeItem(at: target)
+                }
+                try FileManager.default.copyItem(at: self.fileURL, to: target)
+            } catch {
+                let alert = NSAlert(error: error)
+                alert.messageText = "保存图片失败"
+                alert.runModal()
+            }
+        }
+    }
+
     #if CONNECTION_TESTS
     func testClickImage() { viewImage() }
+    func testCopyImage() { copyImage() }
     #endif
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -3554,7 +3868,8 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
     private var resumeRequested = false
     private var isPresentingAPIKey = false
     private var updateButton: NSButton?
-    private var latestUpdate: (version: String, build: Int, url: URL)?
+    private var latestUpdate: DesktopUpdate?
+    private var manualCheckPending = false
     private var updateState = "idle"
     private var apiSettingsSheet: NSWindow?
     private var apiSiteField: NSTextField?
@@ -3912,11 +4227,18 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         historyFitsViewport.priority = .defaultLow
         let avatarView = IdenticonView(frame: NSRect(x: 0, y: 0, width: 30, height: 30))
         avatarView.translatesAutoresizingMaskIntoConstraints = false
-        let updateButton = button("检查更新", action: #selector(checkUpdateClicked))
+        let updateButton = NSButton(title: "", target: self, action: #selector(checkUpdateClicked))
+        updateButton.isBordered = false
+        updateButton.imagePosition = .imageOnly
         updateButton.translatesAutoresizingMaskIntoConstraints = false
         self.updateButton = updateButton
+        showUpdateIcon("arrow.clockwise", "检查更新")
         let footer = NSView()
         footer.translatesAutoresizingMaskIntoConstraints = false
+        let divider = NSBox()
+        divider.boxType = .separator
+        divider.translatesAutoresizingMaskIntoConstraints = false
+        footer.addSubview(divider)
         footer.addSubview(avatarView)
         footer.addSubview(updateButton)
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.refreshDesktopUpdateInfo() }
@@ -3938,7 +4260,13 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
             historyScroll.widthAnchor.constraint(equalTo: stack.widthAnchor),
             historyScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 160),
             footer.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            avatarView.leadingAnchor.constraint(equalTo: footer.leadingAnchor),
+            footer.heightAnchor.constraint(equalToConstant: 48),
+            divider.leadingAnchor.constraint(equalTo: footer.leadingAnchor),
+            divider.trailingAnchor.constraint(equalTo: footer.trailingAnchor),
+            divider.topAnchor.constraint(equalTo: footer.topAnchor),
+            updateButton.widthAnchor.constraint(equalToConstant: 32),
+            updateButton.heightAnchor.constraint(equalToConstant: 32),
+            avatarView.leadingAnchor.constraint(equalTo: footer.leadingAnchor, constant: 4),
             avatarView.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
             avatarView.widthAnchor.constraint(equalToConstant: 30),
             avatarView.heightAnchor.constraint(equalToConstant: 30),
@@ -4404,10 +4732,18 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         return base
     }
 
+    private func showUpdateIcon(_ symbol: String, _ label: String) {
+        updateButton?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
+        updateButton?.contentTintColor = latestUpdate == nil ? .secondaryLabelColor : .controlAccentColor
+        updateButton?.toolTip = label
+        updateButton?.setAccessibilityLabel(label)
+    }
+
     @objc private func checkUpdateClicked() {
+        if updateState == "checking" { manualCheckPending = true }
         guard updateState == "idle" else { return }
         guard let info = latestUpdate else {
-            refreshDesktopUpdateInfo()
+            refreshDesktopUpdateInfo(manual: true)
             return
         }
         let alert = NSAlert()
@@ -4417,42 +4753,43 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         updateState = "downloading"
-        updateButton?.title = "下载 0%"
-        let task = URLSession.shared.downloadTask(with: info.url) { [weak self] tempURL, _, error in
-            guard let self else { return }
-            if let tempURL, error == nil {
-                do {
-                    let dest = self.updateWorkDir.appendingPathComponent("筑手-macOS-\(currentArchitecture)-v\(info.version)-build\(info.build).dmg")
-                    if FileManager.default.fileExists(atPath: dest.path) {
-                        try FileManager.default.removeItem(at: dest)
-                    }
-                    try FileManager.default.moveItem(at: tempURL, to: dest)
-                    DispatchQueue.main.async { self.installDesktopUpdate(dmgURL: dest) }
-                } catch {
-                    DispatchQueue.main.async { self.desktopUpdateFailed("下载保存失败：\(error.localizedDescription)") }
-                }
-            } else {
-                DispatchQueue.main.async { self.desktopUpdateFailed(error?.localizedDescription ?? "网络错误") }
+        showUpdateIcon("arrow.down.circle", "正在下载并验证更新")
+        Task { @MainActor in
+            do {
+                let dmg = try await info.download(to: updateWorkDir)
+                installDesktopUpdate(dmgURL: dmg, expected: info)
+            } catch {
+                desktopUpdateFailed(error.localizedDescription)
             }
         }
-        task.resume()
     }
 
-    private func refreshDesktopUpdateInfo() {
+    private func refreshDesktopUpdateInfo(manual: Bool = false) {
         guard updateState == "idle" else { return }
         updateState = "checking"
-        updateButton?.title = "检查更新…"
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let info = latestDesktopUpdate(currentBuild: self?.currentDesktopBuild ?? 0, architecture: currentArchitecture)
-            DispatchQueue.main.async {
-                guard let self, self.updateState == "checking" else { return }
-                self.latestUpdate = info
-                self.updateState = "idle"
-                if let info {
-                    self.updateButton?.title = "更新 v\(info.version)"
+        manualCheckPending = manual
+        showUpdateIcon("ellipsis.circle", "正在检查更新")
+        Task { @MainActor in
+            do {
+                latestUpdate = try await latestDesktopUpdate(currentBuild: currentDesktopBuild, architecture: currentArchitecture)
+                updateState = "idle"
+                if let info = latestUpdate {
+                    showUpdateIcon("arrow.down.circle.fill", "更新至 v\(info.version) · build\(info.build)")
+                    if manualCheckPending { checkUpdateClicked() }
                 } else {
-                    self.updateButton?.title = "检查更新"
+                    showUpdateIcon("arrow.clockwise", "检查更新")
+                    if manualCheckPending {
+                        let alert = NSAlert()
+                        alert.messageText = "已经是最新版本"
+                        alert.informativeText = "当前版本 · build\(currentDesktopBuild)"
+                        alert.runModal()
+                    }
                 }
+            } catch {
+                updateState = "idle"
+                latestUpdate = nil
+                showUpdateIcon("arrow.clockwise", "检查失败，点击重试")
+                if manualCheckPending { desktopUpdateFailed(error.localizedDescription) }
             }
         }
     }
@@ -4460,7 +4797,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
     private func desktopUpdateFailed(_ message: String) {
         updateState = "idle"
         latestUpdate = nil
-        updateButton?.title = "检查更新"
+        showUpdateIcon("arrow.clockwise", "检查更新")
         let alert = NSAlert()
         alert.messageText = "更新失败"
         alert.informativeText = "无法完成更新：\(message)"
@@ -4471,7 +4808,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
     private func mountDiskImage(_ dmgURL: URL) -> URL? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
-        process.arguments = ["attach", "-nobrowse", "-noauthroot", dmgURL.path]
+        process.arguments = ["attach", "-readonly", "-nobrowse", "-plist", dmgURL.path]
         let output = Pipe()
         process.standardOutput = output
         process.standardError = Pipe()
@@ -4479,11 +4816,10 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else { return nil }
-        let text = String(data: data, encoding: .utf8) ?? ""
-        for line in text.split(separator: "\n") {
-            if let mount = line.split(whereSeparator: { $0.isWhitespace }).first(where: { $0.hasPrefix("/Volumes/") }) {
-                return URL(fileURLWithPath: String(mount))
-            }
+        if let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? JSON,
+           let entities = plist["system-entities"] as? [JSON],
+           let mount = entities.compactMap({ $0["mount-point"] as? String }).first {
+            return URL(fileURLWithPath: mount)
         }
         return nil
     }
@@ -4498,8 +4834,9 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
         process.waitUntilExit()
     }
 
-    private func installDesktopUpdate(dmgURL: URL) {
-        updateButton?.title = "安装中…"
+    private func installDesktopUpdate(dmgURL: URL, expected: DesktopUpdate) {
+        defer { try? FileManager.default.removeItem(at: dmgURL) }
+        showUpdateIcon("shippingbox", "正在安装更新")
         let bundleURL = Bundle.main.bundleURL
         guard bundleURL.pathExtension == "app", !bundleURL.path.hasPrefix("/Volumes/") else {
             desktopUpdateFailed("请先把筑手拖进「应用程序」文件夹，再执行更新。")
@@ -4510,26 +4847,46 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
             return
         }
         defer { detachDiskImage(mount) }
+        let source = mount.appendingPathComponent("筑手.app")
+        guard let candidate = Bundle(url: source), candidate.bundleIdentifier == Bundle.main.bundleIdentifier,
+              candidate.object(forInfoDictionaryKey: "CFBundleVersion") as? String == String(expected.build),
+              candidate.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String == expected.version else {
+            desktopUpdateFailed("安装包内的应用或版本与发布文件名不符。")
+            return
+        }
+        let verifier = Process()
+        verifier.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        verifier.arguments = ["--verify", "--deep", "--strict", source.path]
+        do { try verifier.run() } catch { desktopUpdateFailed(error.localizedDescription); return }
+        verifier.waitUntilExit()
+        guard verifier.terminationStatus == 0 else { desktopUpdateFailed("应用签名完整性检查失败。"); return }
+        guard FileManager.default.isWritableFile(atPath: bundleURL.deletingLastPathComponent().path) else {
+            desktopUpdateFailed("当前安装目录不可写，请将应用放在可写目录后重试。")
+            return
+        }
         let staged = updateWorkDir.appendingPathComponent("staged-筑手.app")
         do {
             if FileManager.default.fileExists(atPath: staged.path) {
                 try FileManager.default.removeItem(at: staged)
             }
-            try FileManager.default.copyItem(at: mount.appendingPathComponent("筑手.app"), to: staged)
+            try FileManager.default.copyItem(at: source, to: staged)
         } catch {
             desktopUpdateFailed("复制新版本失败：\(error.localizedDescription)")
             return
         }
         let script = updateWorkDir.appendingPathComponent("update.sh")
-        let oldPath = bundleURL.deletingLastPathComponent().appendingPathComponent("筑手-old.app").path
+        let oldPath = bundleURL.deletingLastPathComponent().appendingPathComponent("筑手-backup-\(UUID().uuidString).app").path
         do {
             try """
             #!/bin/sh
             while kill -0 "$1" 2>/dev/null; do sleep 0.5; done
-            mv "$2" "$4"
-            ditto "$3" "$2"
-            open "$2"
-            rm -rf "$4"
+            mv "$2" "$4" || exit 1
+            if ditto "$3" "$2" && open "$2"; then
+                rm -rf "$4"
+            else
+                rm -rf "$2"
+                mv "$4" "$2" && open "$2"
+            fi
             """.write(to: script, atomically: true, encoding: .utf8)
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -4542,7 +4899,7 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
             desktopUpdateFailed("启动更新脚本失败：\(error.localizedDescription)")
             return
         }
-        updateButton?.title = "重启中…"
+        showUpdateIcon("power", "正在重启")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { NSApp.terminate(nil) }
     }
 
@@ -5890,7 +6247,23 @@ final class MainWindowController: NSObject, AppServerClientDelegate, NSTextViewD
             guard let self else { return }
             self.showImageEditor(url)
         }
+        image.onCopyImage = { [weak self] url in
+            guard let self else { return false }
+            return self.copyImageToPasteboard(url)
+        }
         return image
+    }
+
+    /// Copy the full-size image file to the pasteboard; falls back to raw data.
+    private func copyImageToPasteboard(_ url: URL) -> Bool {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        if let image = NSImage(contentsOf: url), pasteboard.writeObjects([image]) { return true }
+        if let data = try? Data(contentsOf: url) {
+            pasteboard.setData(data, forType: .png)
+            return true
+        }
+        return false
     }
 
     private func makeImageActivityRow(_ url: URL) -> ActivityRow {
@@ -7168,27 +7541,50 @@ func parseUpdateName(_ name: String, architecture: String) -> (version: String, 
     return (version, build)
 }
 
-func latestDesktopUpdate(currentBuild: Int, architecture: String) -> (version: String, build: Int, url: URL)? {
-    guard let url = URL(string: updateFeedOrigin + "/api/files") else { return nil }
-    var request = URLRequest(url: url)
-    request.setValue("application/json", forHTTPHeaderField: "Accept")
-    let semaphore = DispatchSemaphore(value: 0)
-    var payload: Data?
-    URLSession.shared.dataTask(with: request) { data, _, _ in
-        payload = data
-        semaphore.signal()
-    }.resume()
-    guard semaphore.wait(timeout: .now() + 25) == .success, let data = payload,
-          let files = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
-    var best: (version: String, build: Int, id: String)?
-    for file in files {
-        guard let name = file["name"] as? String, let id = file["id"] as? String,
-              let parsed = parseUpdateName(name, architecture: architecture), parsed.build > currentBuild else { continue }
-        if best == nil || parsed.build > best!.build { best = (parsed.version, parsed.build, id) }
+struct DesktopUpdate {
+    let version: String
+    let build: Int
+    let url: URL
+
+    func download(to directory: URL) async throws -> URL {
+        let (temp, response) = try await URLSession.shared.download(from: url)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        try validateUpdateResponse(response)
+        let dest = directory.appendingPathComponent(UUID().uuidString + ".dmg")
+        try FileManager.default.moveItem(at: temp, to: dest)
+        return dest
     }
-    guard let pick = best, let encoded = pick.id.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
-          let download = URL(string: updateFeedOrigin + "/api/files/\(encoded)/download") else { return nil }
-    return (pick.version, pick.build, download)
+}
+
+private func updateError(_ message: String) -> NSError {
+    NSError(domain: "DesktopUpdate", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+}
+
+private func validateUpdateResponse(_ response: URLResponse) throws {
+    guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+        throw updateError("更新服务器请求失败（HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)）。")
+    }
+}
+
+func latestDesktopUpdate(currentBuild: Int, architecture: String) async throws -> DesktopUpdate? {
+    struct Entry: Decodable {
+        let id: String
+        let name: String
+        var url: URL { URL(string: updateFeedOrigin + "/api/files")!.appendingPathComponent(id).appendingPathComponent("download") }
+    }
+    var request = URLRequest(url: URL(string: updateFeedOrigin + "/api/files")!,
+                             cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+    request.setValue("application/json", forHTTPHeaderField: "Accept")
+    let (data, response) = try await URLSession.shared.data(for: request)
+    try validateUpdateResponse(response)
+    let files = try JSONDecoder().decode([Entry].self, from: data)
+    var best: DesktopUpdate?
+    for file in files {
+        guard let parsed = parseUpdateName(file.name, architecture: architecture),
+              parsed.build > (best?.build ?? currentBuild) else { continue }
+        best = DesktopUpdate(version: parsed.version, build: parsed.build, url: file.url)
+    }
+    return best
 }
 
 func avatarSeed() -> String {
@@ -7216,14 +7612,16 @@ final class IdenticonView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         let seed = avatarSeed()
-        let cell = bounds.width / 5
+        NSColor.white.withAlphaComponent(0.10).setFill()
+        NSBezierPath(ovalIn: bounds).fill()
+        let cell = (bounds.width - 12) / 5
         desktopColor(IdenticonView.palette[Int(seed.prefix(2), radix: 16)! % IdenticonView.palette.count]).setFill()
         for row in 0..<5 {
             for column in 0..<3 {
                 let start = seed.index(seed.startIndex, offsetBy: (row * 3 + column) * 2)
                 guard let value = Int(seed[start...].prefix(2), radix: 16), value % 2 == 1 else { continue }
                 for mirrored in [column, 4 - column] {
-                    NSRect(x: CGFloat(mirrored) * cell, y: CGFloat(row) * cell, width: cell, height: cell).fill()
+                    NSRect(x: 6 + CGFloat(mirrored) * cell, y: 6 + CGFloat(row) * cell, width: cell, height: cell).fill()
                 }
             }
         }
